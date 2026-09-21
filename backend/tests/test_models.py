@@ -26,6 +26,7 @@ from app.models import (
     StockDailyKline,
     SystemSetting,
     User,
+    UserIdentity,
 )
 
 
@@ -247,11 +248,14 @@ async def test_migrate_script_idempotent():
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-    from scripts.migrate_user_management import ensure_users_role_column
+    from scripts.migrate_user_management import (
+        ensure_users_profile_columns,
+        ensure_users_role_column,
+    )
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
-        # 模拟存量库:users 表无 role 列,已有两名用户
+        # 模拟存量库:users 表无 role/email/nickname 列,已有两名用户
         await conn.execute(text(
             "CREATE TABLE users ("
             " id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -268,11 +272,79 @@ async def test_migrate_script_idempotent():
         # 幂等:第二次执行不再 ALTER
         assert (await ensure_users_role_column(conn)) is False
 
+        assert await ensure_users_profile_columns(conn) is True
+        assert (await ensure_users_profile_columns(conn)) is False
+
         rows = (await conn.execute(text("SELECT username, role FROM users"))).all()
         assert rows == [("owner", "admin")]
         cols = (await conn.execute(text("PRAGMA table_info(users)"))).all()
-        assert "role" in [c[1] for c in cols]
+        col_names = [c[1] for c in cols]
+        assert "role" in col_names and "email" in col_names and "nickname" in col_names
     await engine.dispose()
+
+
+# ---- 第二轮(U1): 资料列 + 用户身份表 ----
+
+
+async def test_user_email_nickname_roundtrip(session):
+    """Happy: email / nickname 字段往返."""
+    session.add(User(username="u1", hashed_password="x", email="a@example.com", nickname="甲"))
+    await session.commit()
+    row = (await session.execute(select(User).where(User.username == "u1"))).scalar_one()
+    assert row.email == "a@example.com"
+    assert row.nickname == "甲"
+
+
+async def test_user_email_unique_but_multiple_nulls(session):
+    """Edge: email 唯一约束生效;多个 NULL 允许共存."""
+    session.add(User(username="u1", hashed_password="x", email="a@example.com"))
+    session.add(User(username="u2", hashed_password="x"))
+    session.add(User(username="u3", hashed_password="x"))
+    await session.commit()
+
+    session.add(User(username="u4", hashed_password="x", email="a@example.com"))
+    with pytest.raises(IntegrityError):
+        await session.commit()
+
+
+async def test_user_identity_roundtrip(session):
+    """Happy: UserIdentity 创建/字段往返."""
+    user = User(username="u1", hashed_password="x")
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
+
+    ident = UserIdentity(
+        user_id=user.id, provider="wechat", openid="oX-123",
+        unionid="union-1", nickname="微信昵称",
+    )
+    session.add(ident)
+    await session.commit()
+    await session.refresh(ident)
+
+    assert ident.provider == "wechat"
+    assert ident.openid == "oX-123"
+    assert ident.bound_at is not None
+
+
+async def test_user_identity_provider_openid_unique(session):
+    """Edge: 相同 (provider, openid) 触发唯一约束;同 openid 不同 provider 不冲突."""
+    user = User(username="u1", hashed_password="x")
+    session.add(user)
+    await session.commit()
+    uid = user.id  # rollback 会过期对象,先捕获 id
+
+    session.add(UserIdentity(user_id=uid, provider="wechat", openid="oX-1"))
+    await session.commit()
+    session.add(UserIdentity(user_id=uid, provider="wechat", openid="oX-1"))
+    with pytest.raises(IntegrityError):
+        await session.commit()
+
+    await session.rollback()
+    session.add(UserIdentity(user_id=uid, provider="qq", openid="oX-1"))
+    await session.commit()
+    rows = (await session.execute(select(UserIdentity))).scalars().all()
+    assert {r.provider for r in rows} == {"wechat", "qq"}
 
 
 def _naive_utc():

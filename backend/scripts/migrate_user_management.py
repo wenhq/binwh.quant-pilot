@@ -1,12 +1,14 @@
 """一次性迁移:为用户管理功能补齐数据库结构(幂等,可重复执行).
 
 步骤:
-  1. create_all 建 invitations / system_settings 新表(老代码运行时执行也无害)
-  2. users 表缺 role 列时 ALTER 补列,并将存量用户回填为 admin
+  1. create_all 建 invitations / system_settings / user_identities 新表(老代码运行时执行也无害)
+  2. users 表缺列时逐列 ALTER 补齐:
+     - role: 补列并回填存量用户为 admin
+     - email / nickname: 可空新列,直接补列(无回填需求)
 
 部署顺序(docs/deployment.md §5.2):先停服执行本脚本,再换新镜像重启。
 顺序颠倒会因缺列导致新代码所有 User 查询失败(登录/注册全挂)。
-回滚:ALTER 加列对老代码向后兼容,回滚镜像即可,数据库无需回退。
+回滚:加列对老代码向后兼容,回滚镜像即可,数据库无需回退。
 """
 from __future__ import annotations
 
@@ -22,14 +24,13 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger(__name__)
 
 
-def _users_has_role_column(sync_conn: Connection) -> bool:
-    return "role" in {c["name"] for c in inspect(sync_conn).get_columns("users")}
+def _users_column_names(sync_conn: Connection) -> set[str]:
+    return {c["name"] for c in inspect(sync_conn).get_columns("users")}
 
 
 async def ensure_users_role_column(conn: Connection) -> bool:
     """users 表补 role 列并回填 admin;返回是否执行了 ALTER(幂等)."""
-    has_role = await conn.run_sync(_users_has_role_column)
-    if has_role:
+    if "role" in await _columns(conn):
         logger.info("users.role 列已存在,跳过 ALTER")
         return False
     logger.info("为 users 表新增 role 列,并回填存量用户为 admin ...")
@@ -39,12 +40,34 @@ async def ensure_users_role_column(conn: Connection) -> bool:
     return True
 
 
+async def ensure_users_profile_columns(conn: Connection) -> bool:
+    """users 表补 email / nickname 列(可空,无回填);返回是否执行了 ALTER(幂等)."""
+    cols = await _columns(conn)
+    altered = False
+    if "email" not in cols:
+        logger.info("为 users 表新增 email 列 ...")
+        await conn.execute(text("ALTER TABLE users ADD COLUMN email VARCHAR(320) NULL"))
+        altered = True
+    if "nickname" not in cols:
+        logger.info("为 users 表新增 nickname 列 ...")
+        await conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(64) NULL"))
+        altered = True
+    if not altered:
+        logger.info("users.email / users.nickname 列已存在,跳过")
+    return altered
+
+
+async def _columns(conn: Connection) -> set[str]:
+    return await conn.run_sync(lambda c: _users_column_names(c))
+
+
 async def migrate_user_management() -> None:
-    logger.info("步骤 1/2: create_all 同步新表(invitations / system_settings) ...")
+    logger.info("步骤 1/2: create_all 同步新表(invitations / system_settings / user_identities) ...")
     await init_db()
-    logger.info("步骤 2/2: 检查并补齐 users.role 列 ...")
+    logger.info("步骤 2/2: 检查并补齐 users 新列(role / email / nickname) ...")
     async with engine.begin() as conn:
         await ensure_users_role_column(conn)
+        await ensure_users_profile_columns(conn)
     logger.info("迁移完成")
 
 
