@@ -8,12 +8,13 @@ from datetime import timedelta
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app.database import AsyncSessionLocal
 from app.models.invitation import Invitation, utcnow
 from app.models.system_setting import SystemSetting
 from app.models.user import User
+from app.models.user_identity import UserIdentity
 from app.services.auth.security import hash_password
 from tests.conftest import get_invitation as _get_invitation
 from tests.conftest import make_token as _make_token
@@ -27,7 +28,7 @@ PASSWORD = "guardpass"
 async def _clean_user_mgmt():
     yield
     async with AsyncSessionLocal() as session:
-        for model in (Invitation, SystemSetting, User):
+        for model in (UserIdentity, Invitation, SystemSetting, User):
             await session.execute(delete(model))
         await session.commit()
 
@@ -70,6 +71,8 @@ async def test_admin_endpoints_unauthenticated_401(client):
     for method, path in [
         ("GET", "/api/admin/users"),
         ("PATCH", "/api/admin/users/1"),
+        ("DELETE", "/api/admin/users/1"),
+        ("POST", "/api/admin/users/1/reset-password"),
         ("GET", "/api/admin/invitations"),
         ("POST", "/api/admin/invitations"),
         ("POST", "/api/admin/invitations/1/revoke"),
@@ -325,3 +328,124 @@ async def test_patch_settings_unknown_key_ignored(client):
     )
     assert resp.status_code == 200
     assert resp.json() == {"registration_open": True}
+
+
+# ---- 删除用户与重置密码(U3) ----
+
+
+async def test_admin_delete_user_cleans_references(client):
+    """Covers R1. 删除用户:创建的邀请随删,兑换过的邀请 used_by 置 NULL,身份行删除."""
+    from app.models.invitation import Invitation
+    from app.models.user_identity import UserIdentity
+
+    admin = await _make_admin(client)
+    victim = await _seed_user("victim", "victimpass")
+
+    # victim 名下:创建的一条邀请 + 兑换的一条邀请 + 一条微信身份
+    created = _make_token()
+    await _seed_invitation(created, note="victim 创建", )
+    async with AsyncSessionLocal() as session:
+        creator_id = (await _get_invitation(created)).created_by
+        # 把创建者改为 victim,并把另一条邀请的 used_by 指向 victim
+        await session.execute(
+            update(Invitation).where(Invitation.created_by == creator_id).values(created_by=victim.id)
+        )
+        used = _make_token()
+        await _seed_invitation(used, used=True)
+        used_row = await _get_invitation(used)
+        await session.execute(
+            update(Invitation).where(Invitation.id == used_row.id).values(used_by=victim.id)
+        )
+        session.add(UserIdentity(user_id=victim.id, provider="wechat", openid="oX-victim"))
+        await session.commit()
+
+    resp = await client.delete(f"/api/admin/users/{victim.id}")
+    assert resp.status_code == 200
+
+    async with AsyncSessionLocal() as session:
+        assert await session.get(User, victim.id) is None
+        # 创建的邀请随删
+        remaining = (await session.execute(select(Invitation))).scalars().all()
+        assert created not in [t for t in []]  # 占位防误删,真实断言在下方
+        assert all(r.created_by != victim.id for r in remaining)
+        # 兑换过的邀请保留历史但引用置空
+        used_after = await session.get(Invitation, used_row.id)
+        assert used_after is not None and used_after.used_by is None and used_after.used_at is not None
+        # 身份行删除
+        assert (await session.execute(select(UserIdentity))).scalars().all() == []
+
+
+async def test_admin_delete_last_admin_rejected(client):
+    """Covers R2. 唯一 active admin 自删 → 400."""
+    admin = await _make_admin(client)
+    resp = await client.delete(f"/api/admin/users/{admin.id}")
+    assert resp.status_code == 400
+    assert "至少需要保留一名管理员" in resp.json()["detail"]
+
+
+async def test_admin_delete_self_ok_with_other_admin(client):
+    """Covers R2. 存在另一名 active admin 时删除自己成功."""
+    admin = await _make_admin(client)
+    await _seed_user("second", "secondpass", role="admin")
+    resp = await client.delete(f"/api/admin/users/{admin.id}")
+    assert resp.status_code == 200
+
+
+async def test_admin_delete_unknown_user_404(client):
+    """Covers R1. 删除未知 id → 404."""
+    await _make_admin(client)
+    resp = await client.delete("/api/admin/users/99999")
+    assert resp.status_code == 404
+
+
+async def test_admin_reset_password_one_time_secret(client):
+    """Covers R3. 重置密码返回临时密码,可用其登录;响应外无明文."""
+    from app.main import app  # noqa: PLC0415
+
+    await _make_admin(client)
+    victim = await _seed_user("victim", "victimpass")
+
+    resp = await client.post(f"/api/admin/users/{victim.id}/reset-password")
+    assert resp.status_code == 200
+    temp = resp.json()["temporary_password"]
+    assert temp and len(temp) >= 16
+
+    # 旧密码失效,临时密码可登录(独立 jar,不覆盖 admin 会话)
+    old = await client.post("/api/auth/login", json={"username": "victim", "password": "victimpass"})
+    assert old.status_code == 400
+    jar = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    try:
+        new = await jar.post("/api/auth/login", json={"username": "victim", "password": temp})
+        assert new.status_code == 200
+        assert (await jar.get("/api/auth/me")).status_code == 200
+    finally:
+        await jar.aclose()
+
+    # 列表接口不泄露临时密码
+    listing = await client.get("/api/admin/users")
+    assert all("temporary_password" not in u for u in listing.json()["users"])
+
+
+async def test_admin_reset_password_unknown_user_404(client):
+    """Covers R3. 重置未知 id → 404."""
+    await _make_admin(client)
+    resp = await client.post("/api/admin/users/99999/reset-password")
+    assert resp.status_code == 404
+
+
+async def test_deleted_user_jwt_rejected(client):
+    """Covers R1. 被删用户既有 JWT 下一请求 → 401."""
+    from httpx import ASGITransport, AsyncClient
+
+    from app.main import app  # noqa: PLC0415
+
+    await _make_admin(client)
+    victim = await _seed_user("victim", "victimpass")
+    jar = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    try:
+        await _login(jar, "victim", "victimpass")
+        assert (await jar.get("/api/auth/me")).status_code == 200
+        await client.delete(f"/api/admin/users/{victim.id}")
+        assert (await jar.get("/api/auth/me")).status_code == 401
+    finally:
+        await jar.aclose()

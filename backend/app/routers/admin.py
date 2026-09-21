@@ -1,18 +1,23 @@
-"""管理员专用接口:用户管理 / 邀请管理 / 注册开关(docs/plans/2026-09-21-001).
+"""管理员专用接口:用户管理 / 邀请管理 / 注册开关(docs/plans/2026-09-21-001, 2026-09-22-001).
 
 router 级 require_admin 兜底全部端点;已认证非 admin 统一 403。
 """
+import secrets
+
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.dependencies import get_current_user, require_admin
 from app.database import AsyncSessionLocal
+from app.models.invitation import Invitation
 from app.models.system_setting import SystemSetting
 from app.models.user import User
+from app.models.user_identity import UserIdentity
 from app.schemas.admin import AdminSettingsUpdateRequest, AdminUserUpdateRequest, InvitationCreateRequest
 from app.services.auth import invitations as invitation_service
 from app.services.auth.config import REGISTRATION_OPEN_KEY, registration_open_value
+from app.services.auth.security import hash_password
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
@@ -68,6 +73,53 @@ async def update_user(user_id: int, body: AdminUserUpdateRequest):
             "role": target.role,
             "is_active": target.is_active,
         }
+
+
+@router.delete("/users/{user_id}")
+async def delete_user(user_id: int):
+    """物理删除用户(plan 2026-09-22-001 KTD2):同事务清理其创建的邀请、置空其兑换引用、删其身份行.
+
+    最后管理员保护复用加锁读模式;被删用户既有 JWT 因无状态至过期前仍可携带,查库即 401。
+    """
+    async with AsyncSessionLocal() as session:
+        target = await session.get(User, user_id)
+        if not target:
+            raise HTTPException(status_code=404, detail="用户不存在")
+
+        # 最后管理员保护(加锁读,与 PATCH 同模式):不能删除最后一个 active admin
+        if target.role == "admin" and target.is_active:
+            admin_ids = (
+                await session.execute(
+                    select(User.id)
+                    .where(User.role == "admin", User.is_active.is_(True))
+                    .with_for_update()
+                )
+            ).scalars().all()
+            if all(uid == target.id for uid in admin_ids):
+                raise HTTPException(status_code=400, detail="系统至少需要保留一名管理员")
+
+        # 引用清理:创建的邀请随删;兑换过的邀请保留历史但置空引用
+        await session.execute(delete(Invitation).where(Invitation.created_by == user_id))
+        await session.execute(
+            update(Invitation).where(Invitation.used_by == user_id).values(used_by=None)
+        )
+        await session.execute(delete(UserIdentity).where(UserIdentity.user_id == user_id))
+        await session.delete(target)
+        await session.commit()
+        return {"ok": True, "id": user_id}
+
+
+@router.post("/users/{user_id}/reset-password")
+async def reset_user_password(user_id: int):
+    """管理员重置密码(plan 2026-09-22-001 KTD1):生成临时密码,明文仅此响应出现一次."""
+    async with AsyncSessionLocal() as session:
+        target = await session.get(User, user_id)
+        if not target:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        temporary = secrets.token_urlsafe(12)
+        target.hashed_password = hash_password(temporary)
+        await session.commit()
+        return {"id": target.id, "username": target.username, "temporary_password": temporary}
 
 
 # ---- 邀请管理 ----
