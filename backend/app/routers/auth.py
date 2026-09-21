@@ -91,6 +91,9 @@ async def login(request: Request, response: Response, body: LoginRequest):
         ).scalar_one_or_none()
         if not user or not verify_password(body.password, user.hashed_password):
             raise HTTPException(status_code=400, detail="用户名或密码错误")
+        if not user.is_active:
+            # 密码验证之后再拒:不向未持凭证者泄露账号停用状态
+            raise HTTPException(status_code=403, detail="账号已被禁用")
         access = create_access_token(user.username)
         refresh = create_refresh_token(user.username)
         _set_cookie(response, ACCESS_TOKEN_COOKIE, access, settings.access_token_expire_minutes * 60)
@@ -128,4 +131,9 @@ async def logout(response: Response):
 
 @router.get("/me")
 async def me(current_user: User = Depends(get_current_user)):
-    return {"id": current_user.id, "username": current_user.username, "is_active": current_user.is_active}
+    return {
+        "id": current_user.id,
+        "username": current_user.username,
+        "is_active": current_user.is_active,
+        "role": current_user.role,
+    }
