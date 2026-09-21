@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRouter, useRoute } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { register } from '../api/auth'
 
 const router = useRouter()
+const route = useRoute()
 const loading = ref(false)
 const formData = ref({ username: '', password: '', confirmPassword: '' })
+
+// 邀请链接进入(/#/register?invite=TOKEN):随注册提交,开关关闭时凭此仍可注册
+const inviteToken = typeof route.query.invite === 'string' ? route.query.invite : null
 
 async function handleRegister() {
   if (!formData.value.username || !formData.value.password) {
@@ -19,7 +23,7 @@ async function handleRegister() {
   }
   loading.value = true
   try {
-    await register(formData.value.username, formData.value.password)
+    await register(formData.value.username, formData.value.password, inviteToken)
     message.success('注册成功，请登录')
     router.push('/login')
   } catch (e: any) {
@@ -33,6 +37,14 @@ async function handleRegister() {
 <template>
   <div class="register-page">
     <a-card title="QuantPilot 注册" style="width: 400px; margin: 0 auto">
+      <a-alert
+        v-if="inviteToken"
+        type="success"
+        show-icon
+        message="邀请注册"
+        description="你通过邀请链接注册，注册成功后即可登录。"
+        style="margin-bottom: 16px"
+      />
       <a-form layout="vertical" @submit.prevent="handleRegister">
         <a-form-item label="用户名" name="username" required>
           <a-input v-model:value="formData.username" placeholder="请输入用户名" size="large" />

@@ -5,6 +5,7 @@ import Register from '../views/Register.vue'
 import Dashboard from '../views/Dashboard.vue'
 import EtfView from '../views/EtfView.vue'
 import IndicatorView from '../views/IndicatorView.vue'
+import AdminView from '../views/AdminView.vue'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -18,6 +19,7 @@ const router = createRouter({
         { path: '', name: 'Dashboard', component: Dashboard },
         { path: 'etf', name: 'Etf', component: EtfView },
         { path: 'indicators', name: 'Indicators', component: IndicatorView },
+        { path: 'admin', name: 'Admin', component: AdminView },
       ],
     },
   ],

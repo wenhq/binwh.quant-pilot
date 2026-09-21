@@ -8,6 +8,7 @@ import {
   LineChartOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
+  TeamOutlined,
 } from '@ant-design/icons-vue'
 import { authState, restoreSession } from '../stores/auth'
 import { logout } from '../api/auth'
@@ -19,6 +20,7 @@ const route = useRoute()
 const collapsed = ref(false)
 
 const isLoggedIn = computed(() => !!authState.user)
+const isAdmin = computed(() => authState.user?.role === 'admin')
 
 const selectedKeys = computed(() => {
   const name = route.name
@@ -26,6 +28,7 @@ const selectedKeys = computed(() => {
     if (name === 'Dashboard') return ['dashboard']
     if (name === 'Etf') return ['etf']
     if (name === 'Indicators') return ['indicators']
+    if (name === 'Admin') return ['admin']
   }
   return ['dashboard']
 })
@@ -44,6 +47,7 @@ function handleMenuClick(e: any) {
   if (e.key === 'dashboard') router.push('/')
   else if (e.key === 'etf') router.push('/etf')
   else if (e.key === 'indicators') router.push('/indicators')
+  else if (e.key === 'admin') router.push('/admin')
 }
 </script>
 
@@ -80,6 +84,10 @@ function handleMenuClick(e: any) {
           <a-menu-item key="indicators">
             <LineChartOutlined />
             <span>指标分析</span>
+          </a-menu-item>
+          <a-menu-item v-if="isAdmin" key="admin">
+            <TeamOutlined />
+            <span>用户管理</span>
           </a-menu-item>
         </a-menu>
       </a-layout-sider>
