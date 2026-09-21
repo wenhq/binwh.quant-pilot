@@ -2,12 +2,18 @@
 
 DB isolation comes from the global conftest: app.database binds to a shared
 in-memory SQLite database, `client` guarantees the tables exist, and the autouse
-cleanup below empties the users table after every test so each case starts clean.
+cleanup below empties the user-management tables after every test so each case
+starts clean.
 """
+import hashlib
+import secrets
+
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.database import AsyncSessionLocal
+from app.models.invitation import Invitation
+from app.models.system_setting import SystemSetting
 from app.models.user import User
 from app.services.auth.security import hash_password
 
@@ -16,17 +22,82 @@ from app.services.auth.security import hash_password
 async def _clean_users():
     yield
     async with AsyncSessionLocal() as session:
-        await session.execute(delete(User))
+        for model in (Invitation, SystemSetting, User):
+            await session.execute(delete(model))
         await session.commit()
 
 
-async def _seed_user(username="testuser", password="testpass"):
+async def _seed_user(username="testuser", password="testpass", role="user"):
     async with AsyncSessionLocal() as session:
-        user = User(username=username, hashed_password=hash_password(password), is_active=True)
+        user = User(username=username, hashed_password=hash_password(password), is_active=True, role=role)
         session.add(user)
         await session.commit()
         await session.refresh(user)
         return user
+
+
+def _make_token():
+    return secrets.token_urlsafe(32)
+
+
+def _hash_token(token):
+    """与生产实现一致的哈希方式: SHA-256 hex(见 services/auth/invitations.py)."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+async def _seed_invitation(token, *, expires_at=None, used=False, revoked=False):
+    """插入邀请记录(自建创建者用户),返回 Invitation 行.默认 1 天后过期."""
+    from datetime import timedelta
+
+    from app.models.invitation import utcnow
+
+    async with AsyncSessionLocal() as session:
+        creator = User(username=f"invcreator-{secrets.token_hex(4)}", hashed_password="x")
+        session.add(creator)
+        await session.commit()
+        await session.refresh(creator)
+
+        inv = Invitation(
+            token_hash=_hash_token(token),
+            created_by=creator.id,
+            expires_at=expires_at or utcnow() + timedelta(days=1),
+        )
+        if used:
+            inv.used_by = creator.id
+            inv.used_at = utcnow()
+        if revoked:
+            inv.revoked_at = utcnow()
+        session.add(inv)
+        await session.commit()
+        await session.refresh(inv)
+        return inv
+
+
+async def _get_user(username):
+    async with AsyncSessionLocal() as session:
+        return (
+            await session.execute(select(User).where(User.username == username))
+        ).scalar_one_or_none()
+
+
+async def _get_invitation(token):
+    async with AsyncSessionLocal() as session:
+        return (
+            await session.execute(
+                select(Invitation).where(Invitation.token_hash == _hash_token(token))
+            )
+        ).scalar_one_or_none()
+
+
+async def _set_registration_open(open_):
+    async with AsyncSessionLocal() as session:
+        value = "true" if open_ else "false"
+        row = await session.get(SystemSetting, "registration_open")
+        if row:
+            row.setting_value = value
+        else:
+            session.add(SystemSetting(setting_key="registration_open", setting_value=value))
+        await session.commit()
 
 
 async def test_register_success(client):
@@ -104,3 +175,107 @@ async def test_logout(client):
     assert "refresh_token" not in client.cookies
     me = await client.get("/api/auth/me")
     assert me.status_code == 401
+
+
+# ---- 注册门控与邀请兑换(U2) ----
+
+
+async def test_register_closed_rejected_without_token(client):
+    """Covers R7. 注册开关关闭、无邀请 → 403."""
+    await _seed_user("existing")
+    await _set_registration_open(False)
+    resp = await client.post("/api/auth/register", json={"username": "newuser", "password": "newpass"})
+    assert resp.status_code == 403
+    assert "注册已关闭" in resp.json()["detail"]
+
+
+async def test_register_first_user_becomes_admin(client):
+    """Covers R2. users 表为空时注册 → role=admin."""
+    resp = await client.post("/api/auth/register", json={"username": "owner", "password": "ownerpass"})
+    assert resp.status_code == 201
+    user = await _get_user("owner")
+    assert user.role == "admin"
+
+
+async def test_register_open_creates_plain_user(client):
+    """Happy: 开放状态下注册(非首用户) → role=user."""
+    await _seed_user("existing")
+    resp = await client.post("/api/auth/register", json={"username": "plain", "password": "plainpass"})
+    assert resp.status_code == 201
+    user = await _get_user("plain")
+    assert user.role == "user"
+
+
+async def test_register_with_valid_invitation_when_closed(client):
+    """Covers R8. 开关关闭 + 有效邀请 → 201,邀请变已使用,新用户 role=user."""
+    await _seed_user("existing")
+    token = _make_token()
+    await _seed_invitation(token)
+    await _set_registration_open(False)
+
+    resp = await client.post(
+        "/api/auth/register",
+        json={"username": "guest", "password": "guestpass", "invite_token": token},
+    )
+    assert resp.status_code == 201
+    user = await _get_user("guest")
+    assert user.role == "user"
+    inv = await _get_invitation(token)
+    assert inv.used_by == user.id and inv.used_at is not None
+
+
+async def test_register_duplicate_username_does_not_consume_invitation(client):
+    """Covers R10. 重名预检优先于兑换:400 用户名已存在,邀请仍待使用."""
+    await _seed_user("dupuser")
+    token = _make_token()
+    await _seed_invitation(token)
+
+    resp = await client.post(
+        "/api/auth/register",
+        json={"username": "dupuser", "password": "whatever", "invite_token": token},
+    )
+    assert resp.status_code == 400
+    assert "用户名已存在" in resp.json()["detail"]
+    inv = await _get_invitation(token)
+    assert inv.used_by is None and inv.used_at is None
+
+
+async def test_register_invalid_invitation_generic_error(client):
+    """Edge: 过期/已用/已撤销/不存在的邀请 → 统一 400,不泄露具体原因."""
+    from app.models.invitation import utcnow
+    from datetime import timedelta
+
+    await _seed_user("existing")
+    expired = _make_token()
+    await _seed_invitation(expired, expires_at=utcnow() - timedelta(minutes=1))
+    used = _make_token()
+    await _seed_invitation(used, used=True)
+    revoked = _make_token()
+    await _seed_invitation(revoked, revoked=True)
+
+    for i, token in enumerate([expired, used, revoked, "totally-unknown-token"]):
+        resp = await client.post(
+            "/api/auth/register",
+            json={"username": f"guest{i}", "password": "guestpass", "invite_token": token},
+        )
+        assert resp.status_code == 400, f"token#{i} 应统一 400"
+        assert resp.json()["detail"] == "邀请链接无效或已过期"
+
+
+async def test_register_role_field_ignored(client):
+    """Edge: 请求体携带 role 字段 → 被忽略,落库 user(防提权)."""
+    await _seed_user("existing")
+    resp = await client.post(
+        "/api/auth/register",
+        json={"username": "escalator", "password": "esccalate", "role": "admin"},
+    )
+    assert resp.status_code == 201
+    user = await _get_user("escalator")
+    assert user.role == "user"
+
+
+async def test_register_missing_setting_defaults_open(client):
+    """Edge: system_settings 无记录(键缺失) → 视为开放.清理 fixture 已保证无记录."""
+    await _seed_user("existing")
+    resp = await client.post("/api/auth/register", json={"username": "openguest", "password": "openpass"})
+    assert resp.status_code == 201

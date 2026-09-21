@@ -1,14 +1,17 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.config import settings
 from app.core.dependencies import get_current_user
 from app.database import AsyncSessionLocal
+from app.models.invitation import Invitation
+from app.models.system_setting import SystemSetting
 from app.models.user import User
 from app.schemas.auth import LoginRequest, RegisterRequest
 from app.services.auth.config import ACCESS_TOKEN_COOKIE, REFRESH_TOKEN_COOKIE
+from app.services.auth.invitations import redeem_invitation
 from app.services.auth.security import (
     create_access_token,
     create_refresh_token,
@@ -33,18 +36,48 @@ def _set_cookie(response: Response, key: str, value: str, max_age_seconds: int) 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 async def register(request: Request, response: Response, body: RegisterRequest):
+    """注册:开关关闭时仅凭有效邀请可注册(判定顺序见 plan 2026-09-21-001 HTD).
+
+    事务边界:用户名预检、邀请兑换、用户插入同一事务,任何一步失败整体回滚
+    (预检在兑换之前——重名失败不消耗邀请)。
+    """
     async with AsyncSessionLocal() as session:
+        # 1) 注册开关(键缺失=开放);邀请路径不受开关限制
+        if not body.invite_token:
+            setting = await session.get(SystemSetting, "registration_open")
+            if setting and setting.setting_value != "true":
+                raise HTTPException(status_code=403, detail="注册已关闭,请使用邀请链接")
+
+        # 2) 用户名唯一性预检(优先于兑换,失败不烧邀请)
         existing = (
             await session.execute(select(User).where(User.username == body.username))
         ).scalar_one_or_none()
         if existing:
             raise HTTPException(status_code=400, detail="用户名已存在")
+
+        # 3) 角色:首个注册用户为 admin(全新部署引导);邀请注册一律 user
+        if body.invite_token:
+            role = "user"
+        else:
+            total = (await session.execute(select(func.count()).select_from(User))).scalar_one()
+            role = "admin" if total == 0 else "user"
+
         user = User(
             username=body.username,
             hashed_password=hash_password(body.password),
+            role=role,
             is_active=True,
         )
         session.add(user)
+        await session.flush()  # 取 id,未提交
+
+        # 4) 邀请兑换(与插入同一事务;失败回滚,不残留半注册状态)
+        if body.invite_token:
+            redeemed = await redeem_invitation(session, body.invite_token, user.id)
+            if not redeemed:
+                await session.rollback()
+                raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
+
         await session.commit()
         await session.refresh(user)
         return {"id": user.id, "username": user.username}
