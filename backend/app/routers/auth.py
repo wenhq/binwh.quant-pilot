@@ -7,7 +7,12 @@ from app.core.dependencies import get_current_user
 from app.database import AsyncSessionLocal
 from app.models.system_setting import SystemSetting
 from app.models.user import User
-from app.schemas.auth import LoginRequest, RegisterRequest
+from app.schemas.auth import (
+    ChangePasswordRequest,
+    LoginRequest,
+    ProfileUpdateRequest,
+    RegisterRequest,
+)
 from app.services.auth.config import ACCESS_TOKEN_COOKIE, REFRESH_TOKEN_COOKIE, REGISTRATION_OPEN_KEY, registration_open_value
 from app.services.auth.invitations import redeem_invitation
 from app.services.auth.security import (
@@ -137,4 +142,45 @@ async def me(current_user: User = Depends(get_current_user)):
         "username": current_user.username,
         "is_active": current_user.is_active,
         "role": current_user.role,
+        "email": current_user.email,
+        "nickname": current_user.nickname,
     }
+
+
+@router.post("/change-password")
+async def change_password(body: ChangePasswordRequest, current_user: User = Depends(get_current_user)):
+    """自助修改密码:验证原密码后更新;其余会话仍有效(无状态 JWT,见 plan 2026-09-22-001 R4)."""
+    if not verify_password(body.old_password, current_user.hashed_password):
+        raise HTTPException(status_code=400, detail="原密码错误")
+    async with AsyncSessionLocal() as session:
+        user = await session.get(User, current_user.id)
+        user.hashed_password = hash_password(body.new_password)
+        await session.commit()
+    return {"ok": True}
+
+
+@router.get("/profile")
+async def get_profile(current_user: User = Depends(get_current_user)):
+    return {
+        "username": current_user.username,
+        "email": current_user.email,
+        "nickname": current_user.nickname,
+    }
+
+
+@router.patch("/profile")
+async def update_profile(body: ProfileUpdateRequest, current_user: User = Depends(get_current_user)):
+    """更新自己资料;仅处理请求中出现的字段(model_fields_set 区分"未传"与"显式置 null")."""
+    async with AsyncSessionLocal() as session:
+        user = await session.get(User, current_user.id)
+        if "email" in body.model_fields_set:
+            user.email = body.email
+        if "nickname" in body.model_fields_set:
+            user.nickname = body.nickname
+        try:
+            await session.commit()
+        except IntegrityError:
+            # 并发设置同一邮箱:预检之外唯一索引兜底,归一为业务 400
+            await session.rollback()
+            raise HTTPException(status_code=400, detail="邮箱已被使用") from None
+        return {"username": user.username, "email": user.email, "nickname": user.nickname}

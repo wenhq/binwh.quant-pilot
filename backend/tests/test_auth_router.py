@@ -37,6 +37,11 @@ async def _seed_user(username="testuser", password="testpass", role="user"):
         return user
 
 
+async def _login(client, username, password):
+    resp = await client.post("/api/auth/login", json={"username": username, "password": password})
+    assert resp.status_code == 200, f"login 失败: {resp.status_code} {resp.text}"
+
+
 async def _get_user(username):
     async with AsyncSessionLocal() as session:
         return (
@@ -234,3 +239,104 @@ async def test_register_missing_setting_defaults_open(client):
     await _seed_user("existing")
     resp = await client.post("/api/auth/register", json={"username": "openguest", "password": "openpass"})
     assert resp.status_code == 201
+
+
+# ---- 自助改密码与资料(U2) ----
+
+
+async def test_change_password_success_and_relogin(client):
+    """Happy: 正确原密码改密 → 新密码可登录、旧密码不可."""
+    from httpx import ASGITransport, AsyncClient
+
+    from app.main import app  # noqa: PLC0415
+
+    await _seed_user("pwuser", "oldpass1")
+    jar = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    try:
+        await _login(jar, "pwuser", "oldpass1")
+        resp = await jar.post(
+            "/api/auth/change-password",
+            json={"old_password": "oldpass1", "new_password": "newpass1"},
+        )
+        assert resp.status_code == 200
+    finally:
+        await jar.aclose()
+
+    ok = await client.post("/api/auth/login", json={"username": "pwuser", "password": "newpass1"})
+    assert ok.status_code == 200
+    old = await client.post("/api/auth/login", json={"username": "pwuser", "password": "oldpass1"})
+    assert old.status_code == 400
+
+
+async def test_change_password_wrong_old(client):
+    """Edge: 原密码错误 → 400 原密码错误."""
+    await _seed_user("pwuser", "oldpass1")
+    login = await client.post("/api/auth/login", json={"username": "pwuser", "password": "oldpass1"})
+    assert login.status_code == 200
+    resp = await client.post(
+        "/api/auth/change-password",
+        json={"old_password": "wrongpass", "new_password": "newpass1"},
+    )
+    assert resp.status_code == 400
+    assert "原密码错误" in resp.json()["detail"]
+
+
+async def test_change_password_too_short_new(client):
+    """Edge: 新密码过短 → 422."""
+    await _seed_user("pwuser", "oldpass1")
+    login = await client.post("/api/auth/login", json={"username": "pwuser", "password": "oldpass1"})
+    assert login.status_code == 200
+    resp = await client.post(
+        "/api/auth/change-password",
+        json={"old_password": "oldpass1", "new_password": "123"},
+    )
+    assert resp.status_code == 422
+
+
+async def test_profile_update_and_read(client):
+    """Happy: PATCH 资料 → GET /auth/me 回读一致."""
+    await _seed_user("prof", "profpass")
+    login = await client.post("/api/auth/login", json={"username": "prof", "password": "profpass"})
+    assert login.status_code == 200
+
+    resp = await client.patch(
+        "/api/auth/profile", json={"email": "prof@example.com", "nickname": "小明"}
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"username": "prof", "email": "prof@example.com", "nickname": "小明"}
+
+    me = await client.get("/api/auth/me")
+    assert me.json()["email"] == "prof@example.com"
+    assert me.json()["nickname"] == "小明"
+
+
+async def test_profile_email_taken_by_other(client):
+    """Edge: email 被他人占用 → 400 邮箱已被使用."""
+    await _seed_user("other", "otherpass", )
+    async with AsyncSessionLocal() as session:
+        row = await session.get(User, (await _get_user("other")).id)
+        row.email = "taken@example.com"
+        await session.commit()
+
+    await _seed_user("me2", "mepass2")
+    login = await client.post("/api/auth/login", json={"username": "me2", "password": "mepass2"})
+    assert login.status_code == 200
+    resp = await client.patch("/api/auth/profile", json={"email": "taken@example.com"})
+    assert resp.status_code == 400
+    assert "邮箱已被使用" in resp.json()["detail"]
+
+
+async def test_profile_email_clear_then_reusable(client):
+    """Edge: email 置 null 清除后,他人可使用同一邮箱."""
+    await _seed_user("u1", "u1pass1")
+    login = await client.post("/api/auth/login", json={"username": "u1", "password": "u1pass1"})
+    assert login.status_code == 200
+    assert (await client.patch("/api/auth/profile", json={"email": "x@example.com"})).status_code == 200
+    assert (await client.patch("/api/auth/profile", json={"email": None})).status_code == 200
+
+    await _seed_user("u2", "u2pass2")
+    login2 = await client.post("/api/auth/login", json={"username": "u2", "password": "u2pass2"})
+    assert login2.status_code == 200
+    resp = await client.patch("/api/auth/profile", json={"email": "x@example.com"})
+    assert resp.status_code == 200
+    assert resp.json()["email"] == "x@example.com"

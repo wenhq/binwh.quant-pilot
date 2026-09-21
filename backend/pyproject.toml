@@ -28,6 +28,8 @@ dependencies = [
     "passlib[bcrypt]>=1.7.4",
     # 钉在 4.0.x：bcrypt 4.1+ 移除 __about__ 模块，passlib 1.7.4 读取版本号会报错
     "bcrypt>=4.0.1,<4.1",
+    # 用户资料 EmailStr 校验(pydantic EmailStr 的依赖)
+    "email-validator>=2.3.0",
 ]
 
 [dependency-groups]
