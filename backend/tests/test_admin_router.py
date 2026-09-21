@@ -107,8 +107,15 @@ async def _get_invitation(token):
 
 
 async def test_admin_endpoints_unauthenticated_401(client):
-    # U4 落地后在此补充 invitations / settings 端点的 401 断言
-    for method, path in [("GET", "/api/admin/users"), ("PATCH", "/api/admin/users/1")]:
+    for method, path in [
+        ("GET", "/api/admin/users"),
+        ("PATCH", "/api/admin/users/1"),
+        ("GET", "/api/admin/invitations"),
+        ("POST", "/api/admin/invitations"),
+        ("POST", "/api/admin/invitations/1/revoke"),
+        ("GET", "/api/admin/settings"),
+        ("PATCH", "/api/admin/settings"),
+    ]:
         resp = await client.request(method, path, json={})
         assert resp.status_code == 401, f"{method} {path} 应 401,得到 {resp.status_code}"
 
@@ -254,3 +261,107 @@ async def test_me_returns_role(client):
     resp = await client.get("/api/auth/me")
     assert resp.status_code == 200
     assert resp.json()["role"] == "admin"
+
+
+# ---- 邀请管理与注册开关(U4) ----
+
+
+async def test_create_invitation_returns_token_once(client):
+    """Covers R14. 创建返回明文 token + expires_at;列表中无 token 列."""
+    await _make_admin(client)
+
+    resp = await client.post("/api/admin/invitations", json={"note": "邀请同事"})
+    assert resp.status_code in (200, 201)
+    body = resp.json()
+    assert body["token"] and len(body["token"]) >= 32
+    assert body["expires_at"]
+    assert body["note"] == "邀请同事"
+
+    listing = await client.get("/api/admin/invitations")
+    rows = listing.json()["invitations"]
+    assert len(rows) == 1
+    assert "token" not in rows[0] and "token_hash" not in rows[0]
+    assert rows[0]["status"] == "pending"
+    assert rows[0]["note"] == "邀请同事"
+
+
+async def test_invitation_status_precedence(client):
+    """Covers R14. 状态推导优先级: 已使用 > 已撤销 > 已过期 > 待使用."""
+    await _make_admin(client)
+
+    # 已使用 + 已撤销 → 显示"已使用"(历史保持真实)
+    both = _make_token()
+    await _seed_invitation(both, used=True, revoked=True)
+    # 已撤销
+    revoked = _make_token()
+    await _seed_invitation(revoked, revoked=True)
+    # 已过期
+    expired = _make_token()
+    await _seed_invitation(expired, expires_at=utcnow() - timedelta(minutes=1))
+    # 待使用
+    pending = _make_token()
+    await _seed_invitation(pending)
+
+    listing = await client.get("/api/admin/invitations")
+    id_to_token = {}
+    for tok in (both, revoked, expired, pending):
+        id_to_token[(await _get_invitation(tok)).id] = tok
+    status_by_token = {id_to_token[r["id"]]: r["status"] for r in listing.json()["invitations"]}
+    assert status_by_token[both] == "used"
+    assert status_by_token[revoked] == "revoked"
+    assert status_by_token[expired] == "expired"
+    assert status_by_token[pending] == "pending"
+
+
+async def test_revoke_then_redeem_fails_and_double_revoke_idempotent(client):
+    """Covers R14. 撤销后兑换失败;重复撤销 200 不变."""
+    await _make_admin(client)
+    token = _make_token()
+    inv = await _seed_invitation(token)
+
+    resp = await client.post(f"/api/admin/invitations/{inv.id}/revoke")
+    assert resp.status_code == 200
+
+    # 注册开关关闭下用已撤销邀请 → 仍统一 400
+    await client.patch("/api/admin/settings", json={"registration_open": False})
+    reg = await client.post(
+        "/api/auth/register",
+        json={"username": "guest", "password": "guestpass", "invite_token": token},
+    )
+    assert reg.status_code == 400
+
+    # 重复撤销幂等
+    resp2 = await client.post(f"/api/admin/invitations/{inv.id}/revoke")
+    assert resp2.status_code == 200
+
+
+async def test_revoke_unknown_invitation_404(client):
+    await _make_admin(client)
+    resp = await client.post("/api/admin/invitations/99999/revoke")
+    assert resp.status_code == 404
+
+
+async def test_settings_default_open_and_patch_roundtrip(client):
+    """Covers R15. GET 默认开放;PATCH 关闭后 GET 为关闭."""
+    await _make_admin(client)
+
+    resp = await client.get("/api/admin/settings")
+    assert resp.status_code == 200
+    assert resp.json() == {"registration_open": True}
+
+    patch = await client.patch("/api/admin/settings", json={"registration_open": False})
+    assert patch.status_code == 200
+    assert patch.json() == {"registration_open": False}
+
+    resp2 = await client.get("/api/admin/settings")
+    assert resp2.json() == {"registration_open": False}
+
+
+async def test_patch_settings_unknown_key_ignored(client):
+    """Edge: PATCH settings 携带未知键 → 被忽略,仅 registration_open 生效."""
+    await _make_admin(client)
+    resp = await client.patch(
+        "/api/admin/settings", json={"registration_open": True, "invite_expire_days": 999}
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"registration_open": True}

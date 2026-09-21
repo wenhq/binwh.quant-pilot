@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
 
+    # 注册与邀请(注册开关存 system_settings 表,运行时可切,不在此处)
+    invitation_expire_days: int = 7
+
     # HTTP security
     # 生产环境（HTTPS）必须设为 true，否则浏览器拒绝设置/回传 cookie
     cookie_secure: bool = False
