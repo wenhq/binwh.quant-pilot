@@ -13,7 +13,13 @@ from app.schemas.auth import (
     ProfileUpdateRequest,
     RegisterRequest,
 )
-from app.services.auth.config import ACCESS_TOKEN_COOKIE, REFRESH_TOKEN_COOKIE, REGISTRATION_OPEN_KEY, registration_open_value
+from app.services.auth.config import (
+    ACCESS_TOKEN_COOKIE,
+    REFRESH_TOKEN_COOKIE,
+    REGISTRATION_OPEN_KEY,
+    registration_open_value,
+    set_auth_cookie as _set_cookie,
+)
 from app.services.auth.invitations import redeem_invitation
 from app.services.auth.security import (
     create_access_token,
@@ -24,17 +30,6 @@ from app.services.auth.security import (
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-
-
-def _set_cookie(response: Response, key: str, value: str, max_age_seconds: int) -> None:
-    response.set_cookie(
-        key=key,
-        value=value,
-        httponly=True,
-        samesite="lax",
-        secure=settings.cookie_secure,
-        max_age=max_age_seconds,
-    )
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)

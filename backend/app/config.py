@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     # 注册与邀请(注册开关存 system_settings 表,运行时可切,不在此处)
     invitation_expire_days: int = 7
 
+    # 微信扫码登录(开放平台网站应用;凭据缺失时功能不可用,见 docs/plans/2026-09-22-001 KTD7)
+    wechat_open_app_id: str = ""
+    wechat_open_secret: str = ""
+    wechat_callback_base_url: str = ""
+
     # HTTP security
     # 生产环境（HTTPS）必须设为 true，否则浏览器拒绝设置/回传 cookie
     cookie_secure: bool = False

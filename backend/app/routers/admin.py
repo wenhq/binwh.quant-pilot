@@ -151,33 +151,55 @@ async def revoke_invitation(invitation_id: int):
         return {"id": inv.id, "status": invitation_service.invitation_status(inv)}
 
 
-# ---- 注册开关 ----
+# ---- 注册开关与微信登录开关 ----
+
+WECHAT_ENABLED_KEY = "wechat_login_enabled"  # 键缺失=关闭(新功能默认收,与注册开关相反)
+
+
+def _wechat_enabled_value(row: SystemSetting | None) -> bool:
+    return row is not None and row.setting_value == "true"
+
+
+async def _upsert_bool_setting(session, key: str, value: bool) -> None:
+    """布尔设置键 upsert;并发首建撞主键时回退为更新(get-then-insert 竞态兜底)."""
+    setting_value = "true" if value else "false"
+    row = await session.get(SystemSetting, key)
+    if row:
+        row.setting_value = setting_value
+    else:
+        session.add(SystemSetting(setting_key=key, setting_value=setting_value))
+        try:
+            await session.commit()
+            return
+        except IntegrityError:
+            await session.rollback()
+            row = await session.get(SystemSetting, key)
+            row.setting_value = setting_value
+    await session.commit()
 
 
 @router.get("/settings")
 async def get_settings():
     async with AsyncSessionLocal() as session:
-        row = await session.get(SystemSetting, REGISTRATION_OPEN_KEY)
-        return {"registration_open": registration_open_value(row)}
+        reg_row = await session.get(SystemSetting, REGISTRATION_OPEN_KEY)
+        wx_row = await session.get(SystemSetting, WECHAT_ENABLED_KEY)
+        return {
+            "registration_open": registration_open_value(reg_row),
+            "wechat_login_enabled": _wechat_enabled_value(wx_row),
+        }
 
 
 @router.patch("/settings")
 async def update_settings(body: AdminSettingsUpdateRequest):
-    """更新注册开关;请求模型仅声明 registration_open,其他键由 pydantic 忽略."""
-    value = "true" if body.registration_open else "false"
+    """更新开关;请求模型仅声明两个布尔键,其余键由 pydantic 忽略."""
     async with AsyncSessionLocal() as session:
-        row = await session.get(SystemSetting, REGISTRATION_OPEN_KEY)
-        if row:
-            row.setting_value = value
-        else:
-            session.add(SystemSetting(setting_key=REGISTRATION_OPEN_KEY, setting_value=value))
-            try:
-                await session.commit()
-                return {"registration_open": body.registration_open}
-            except IntegrityError:
-                # 并发首建撞主键:回滚后转为更新已存在行(get-then-insert 竞态兜底)
-                await session.rollback()
-                row = await session.get(SystemSetting, REGISTRATION_OPEN_KEY)
-                row.setting_value = value
-        await session.commit()
-        return {"registration_open": body.registration_open}
+        if body.registration_open is not None:
+            await _upsert_bool_setting(session, REGISTRATION_OPEN_KEY, body.registration_open)
+        if body.wechat_login_enabled is not None:
+            await _upsert_bool_setting(session, WECHAT_ENABLED_KEY, body.wechat_login_enabled)
+        reg_row = await session.get(SystemSetting, REGISTRATION_OPEN_KEY)
+        wx_row = await session.get(SystemSetting, WECHAT_ENABLED_KEY)
+        return {
+            "registration_open": registration_open_value(reg_row),
+            "wechat_login_enabled": _wechat_enabled_value(wx_row),
+        }

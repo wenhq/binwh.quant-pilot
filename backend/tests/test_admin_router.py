@@ -305,29 +305,40 @@ async def test_revoke_unknown_invitation_404(client):
 
 
 async def test_settings_default_open_and_patch_roundtrip(client):
-    """Covers R15. GET 默认开放;PATCH 关闭后 GET 为关闭."""
+    """Covers R15. GET 默认注册开放/微信关闭;PATCH 关闭后 GET 为关闭."""
     await _make_admin(client)
 
     resp = await client.get("/api/admin/settings")
     assert resp.status_code == 200
-    assert resp.json() == {"registration_open": True}
+    assert resp.json() == {"registration_open": True, "wechat_login_enabled": False}
 
     patch = await client.patch("/api/admin/settings", json={"registration_open": False})
     assert patch.status_code == 200
-    assert patch.json() == {"registration_open": False}
+    assert patch.json() == {"registration_open": False, "wechat_login_enabled": False}
 
     resp2 = await client.get("/api/admin/settings")
-    assert resp2.json() == {"registration_open": False}
+    assert resp2.json() == {"registration_open": False, "wechat_login_enabled": False}
 
 
 async def test_patch_settings_unknown_key_ignored(client):
-    """Edge: PATCH settings 携带未知键 → 被忽略,仅 registration_open 生效."""
+    """Edge: PATCH settings 携带未知键 → 被忽略,仅声明的布尔键生效."""
     await _make_admin(client)
     resp = await client.patch(
         "/api/admin/settings", json={"registration_open": True, "invite_expire_days": 999}
     )
     assert resp.status_code == 200
-    assert resp.json() == {"registration_open": True}
+    assert resp.json() == {"registration_open": True, "wechat_login_enabled": False}
+
+
+async def test_patch_settings_wechat_toggle(client):
+    """Covers R9. 微信登录开关往返;键缺失默认关闭."""
+    await _make_admin(client)
+    resp = await client.get("/api/admin/settings")
+    assert resp.json()["wechat_login_enabled"] is False
+
+    patch = await client.patch("/api/admin/settings", json={"wechat_login_enabled": True})
+    assert patch.json() == {"registration_open": True, "wechat_login_enabled": True}
+    assert (await client.get("/api/admin/settings")).json()["wechat_login_enabled"] is True
 
 
 # ---- 删除用户与重置密码(U3) ----

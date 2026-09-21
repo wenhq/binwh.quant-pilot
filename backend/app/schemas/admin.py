@@ -16,6 +16,7 @@ class InvitationCreateRequest(BaseModel):
 
 
 class AdminSettingsUpdateRequest(BaseModel):
-    """注册开关设置:仅此一键,其余键由 pydantic 忽略."""
+    """开关设置:两键均可选(仅更新出现的键),其余键由 pydantic 忽略."""
 
-    registration_open: bool
+    registration_open: bool | None = None
+    wechat_login_enabled: bool | None = None

@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.database import init_db
-from app.routers import admin, auth, data, health, indicators, market_regime
+from app.routers import admin, auth, data, health, indicators, market_regime, wechat
 from app.services.scheduler import start_scheduler, stop_scheduler
 
 
@@ -30,6 +30,7 @@ app.add_middleware(
 app.include_router(health, prefix="/api")
 app.include_router(data, prefix="/api")
 app.include_router(auth, prefix="/api")
+app.include_router(wechat, prefix="/api")
 app.include_router(admin, prefix="/api")
 app.include_router(indicators, prefix="/api")
 app.include_router(market_regime, prefix="/api")
