@@ -15,6 +15,14 @@ export interface AdminUserRow {
   created_at: string
 }
 
+/** PATCH /admin/users/{id} 的实际响应(不含 created_at) */
+export interface AdminUserPatchResult {
+  id: number
+  username: string
+  role: UserRole
+  is_active: boolean
+}
+
 export type InvitationStatus = 'pending' | 'used' | 'expired' | 'revoked'
 
 export interface InvitationRow {

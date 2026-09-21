@@ -4,8 +4,6 @@
 admin 造法:注册+登录后直改会话 role(plan U3 约定)。需要普通用户的场景先显式
 seed——清理后 users 表为空,"首次注册"会意外造出 admin,使 403 断言次序脆弱。
 """
-import hashlib
-import secrets
 from datetime import timedelta
 
 import pytest
@@ -17,6 +15,9 @@ from app.models.invitation import Invitation, utcnow
 from app.models.system_setting import SystemSetting
 from app.models.user import User
 from app.services.auth.security import hash_password
+from tests.conftest import get_invitation as _get_invitation
+from tests.conftest import make_token as _make_token
+from tests.conftest import seed_invitation as _seed_invitation
 
 USERNAME = "guarduser"
 PASSWORD = "guardpass"
@@ -60,47 +61,6 @@ async def _make_admin(client, username=USERNAME, password=PASSWORD):
         await session.commit()
         await session.refresh(user)
         return user
-
-
-def _hash_token(token):
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def _make_token():
-    return secrets.token_urlsafe(32)
-
-
-async def _seed_invitation(token, *, expires_at=None, used=False, revoked=False, note=None):
-    async with AsyncSessionLocal() as session:
-        creator = User(username=f"creator-{secrets.token_hex(4)}", hashed_password="x", role="admin")
-        session.add(creator)
-        await session.commit()
-        await session.refresh(creator)
-
-        inv = Invitation(
-            token_hash=_hash_token(token),
-            note=note,
-            created_by=creator.id,
-            expires_at=expires_at or utcnow() + timedelta(days=1),
-        )
-        if used:
-            inv.used_by = creator.id
-            inv.used_at = utcnow()
-        if revoked:
-            inv.revoked_at = utcnow()
-        session.add(inv)
-        await session.commit()
-        await session.refresh(inv)
-        return inv
-
-
-async def _get_invitation(token):
-    async with AsyncSessionLocal() as session:
-        return (
-            await session.execute(
-                select(Invitation).where(Invitation.token_hash == _hash_token(token))
-            )
-        ).scalar_one_or_none()
 
 
 # ---- require_admin 三角(U3) ----

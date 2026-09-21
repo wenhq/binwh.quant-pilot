@@ -12,7 +12,7 @@ import {
   updateSettings,
   updateUser,
 } from '../api/admin'
-import type { AdminUserRow, InvitationRow } from '../types/auth'
+import type { AdminUserRow, InvitationRow, UserRole } from '../types/auth'
 
 const isAdmin = computed(() => authState.user?.role === 'admin')
 const activeTab = ref('users')
@@ -39,7 +39,13 @@ const userColumns = [
 ]
 
 function formatTime(value: string | null): string {
-  return value ? value.replace('T', ' ').slice(0, 16) : '-'
+  if (!value) return '-'
+  // 邀请时间为 naive UTC 序列化(带 Z 后缀)→ 转本地时间展示;
+  // users.created_at 为数据库服务器时间(无后缀)→ 原样展示,两套时钟语义不同
+  if (value.endsWith('Z')) {
+    return new Date(value).toLocaleString('zh-CN', { hour12: false })
+  }
+  return value.replace('T', ' ').slice(0, 16)
 }
 
 function isSelf(record: AdminUserRow): boolean {
@@ -66,7 +72,7 @@ async function refreshSelf() {
   }
 }
 
-async function applyUserPatch(record: AdminUserRow, payload: { role?: string; is_active?: boolean }) {
+async function applyUserPatch(record: AdminUserRow, payload: { role?: UserRole; is_active?: boolean }) {
   try {
     const updated = await updateUser(record.id, payload)
     Object.assign(record, updated)
@@ -79,7 +85,7 @@ async function applyUserPatch(record: AdminUserRow, payload: { role?: string; is
 
 function onRoleChange(record: AdminUserRow, role: string) {
   if (role === record.role) return
-  const apply = () => applyUserPatch(record, { role })
+  const apply = () => applyUserPatch(record, { role: role as UserRole })
   if (isSelf(record)) {
     Modal.confirm({
       title: '修改自己的角色',
@@ -317,7 +323,7 @@ onMounted(() => {
           :confirm-loading="inviteCreating"
           @ok="handleCreateInvitation"
         >
-          <p class="modal-hint">链接默认 7 天内有效、仅可使用一次;请从部署站点生成(开发环境会拼出 localhost 链接)。</p>
+          <p class="modal-hint">链接有效期以生成结果展示的过期时间为准（默认 7 天）、仅可使用一次；请从部署站点生成（开发环境会拼出 localhost 链接）。</p>
           <a-input v-model:value="inviteNote" placeholder="备注:邀请对象(选填)" :maxlength="200" />
         </a-modal>
 

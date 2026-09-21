@@ -3,14 +3,16 @@
 router 级 require_admin 兜底全部端点;已认证非 admin 统一 403。
 """
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
-from app.core.dependencies import require_admin
+from app.core.dependencies import get_current_user, require_admin
 from app.database import AsyncSessionLocal
 from app.models.system_setting import SystemSetting
 from app.models.user import User
 from app.schemas.admin import AdminSettingsUpdateRequest, AdminUserUpdateRequest, InvitationCreateRequest
 from app.services.auth import invitations as invitation_service
+from app.services.auth.config import REGISTRATION_OPEN_KEY, registration_open_value
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
@@ -43,20 +45,18 @@ async def update_user(user_id: int, body: AdminUserUpdateRequest):
         new_role = body.role if body.role is not None else target.role
         new_active = body.is_active if body.is_active is not None else target.is_active
 
-        # 最后管理员保护:目标当前是 active admin 且修补后不再是 → 需存在其他 active admin
+        # 最后管理员保护:目标当前是 active admin 且修补后不再是 → 需存在其他 active admin。
+        # 计数用加锁读(当前读):并发"互降"时后到者能看到先到者已提交的降级结果,
+        # 避免 REPEATABLE READ 快照读下双双通过检查、把 active admin 数清零(SQLite 测试库忽略 FOR UPDATE)。
         if target.role == "admin" and target.is_active and not (new_role == "admin" and new_active):
-            others = (
+            admin_ids = (
                 await session.execute(
-                    select(func.count())
-                    .select_from(User)
-                    .where(
-                        User.role == "admin",
-                        User.is_active.is_(True),
-                        User.id != target.id,
-                    )
+                    select(User.id)
+                    .where(User.role == "admin", User.is_active.is_(True))
+                    .with_for_update()
                 )
-            ).scalar_one()
-            if others == 0:
+            ).scalars().all()
+            if all(uid == target.id for uid in admin_ids):
                 raise HTTPException(status_code=400, detail="系统至少需要保留一名管理员")
 
         target.role = new_role
@@ -74,8 +74,11 @@ async def update_user(user_id: int, body: AdminUserUpdateRequest):
 
 
 @router.post("/invitations", status_code=201)
-async def create_invitation(body: InvitationCreateRequest, current_user: User = Depends(require_admin)):
-    """创建邀请;明文 token 仅在此响应中出现一次(数据库只存哈希)."""
+async def create_invitation(body: InvitationCreateRequest, current_user: User = Depends(get_current_user)):
+    """创建邀请;明文 token 仅在此响应中出现一次(数据库只存哈希).
+
+    admin 身份由 router 级守卫保证,此处参数仅需 get_current_user 取当前用户作 created_by。
+    """
     async with AsyncSessionLocal() as session:
         return await invitation_service.create_invitation(session, current_user.id, body.note)
 
@@ -99,26 +102,30 @@ async def revoke_invitation(invitation_id: int):
 # ---- 注册开关 ----
 
 
-def _registration_open_value(row: SystemSetting | None) -> bool:
-    return row is None or row.setting_value == "true"
-
-
 @router.get("/settings")
 async def get_settings():
     async with AsyncSessionLocal() as session:
-        row = await session.get(SystemSetting, "registration_open")
-        return {"registration_open": _registration_open_value(row)}
+        row = await session.get(SystemSetting, REGISTRATION_OPEN_KEY)
+        return {"registration_open": registration_open_value(row)}
 
 
 @router.patch("/settings")
 async def update_settings(body: AdminSettingsUpdateRequest):
     """更新注册开关;请求模型仅声明 registration_open,其他键由 pydantic 忽略."""
+    value = "true" if body.registration_open else "false"
     async with AsyncSessionLocal() as session:
-        row = await session.get(SystemSetting, "registration_open")
-        value = "true" if body.registration_open else "false"
+        row = await session.get(SystemSetting, REGISTRATION_OPEN_KEY)
         if row:
             row.setting_value = value
         else:
-            session.add(SystemSetting(setting_key="registration_open", setting_value=value))
+            session.add(SystemSetting(setting_key=REGISTRATION_OPEN_KEY, setting_value=value))
+            try:
+                await session.commit()
+                return {"registration_open": body.registration_open}
+            except IntegrityError:
+                # 并发首建撞主键:回滚后转为更新已存在行(get-then-insert 竞态兜底)
+                await session.rollback()
+                row = await session.get(SystemSetting, REGISTRATION_OPEN_KEY)
+                row.setting_value = value
         await session.commit()
         return {"registration_open": body.registration_open}

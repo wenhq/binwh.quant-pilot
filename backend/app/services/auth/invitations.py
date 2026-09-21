@@ -8,7 +8,7 @@
 """
 import hashlib
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +25,11 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def _iso_utc(dt: datetime | None) -> str | None:
+    """naive UTC 序列化为 ISO8601 带 Z 后缀——前端据此转本地时间展示(否则会当作本地时间,过期时间显得提前)."""
+    return dt.isoformat() + "Z" if dt else None
+
+
 async def create_invitation(session: AsyncSession, created_by: int, note: str | None) -> dict:
     """创建邀请;明文 token 仅在此返回值中出现一次."""
     token = generate_token()
@@ -37,7 +42,7 @@ async def create_invitation(session: AsyncSession, created_by: int, note: str | 
     session.add(inv)
     await session.commit()
     await session.refresh(inv)
-    return {"id": inv.id, "token": token, "expires_at": inv.expires_at.isoformat(), "note": inv.note}
+    return {"id": inv.id, "token": token, "expires_at": _iso_utc(inv.expires_at), "note": inv.note}
 
 
 def invitation_status(inv: Invitation, now=None) -> str:
@@ -59,8 +64,8 @@ async def list_invitations(session: AsyncSession) -> list[dict]:
             "id": inv.id,
             "note": inv.note,
             "status": invitation_status(inv),
-            "created_at": inv.created_at.isoformat() if inv.created_at else None,
-            "expires_at": inv.expires_at.isoformat(),
+            "created_at": _iso_utc(inv.created_at),
+            "expires_at": _iso_utc(inv.expires_at),
         }
         for inv in invs
     ]

@@ -1,6 +1,7 @@
 import api from './index'
 import type {
   AdminSettings,
+  AdminUserPatchResult,
   AdminUserRow,
   CreateInvitationResult,
   InvitationRow,
@@ -15,7 +16,7 @@ export async function getUsers(): Promise<AdminUserRow[]> {
 export async function updateUser(
   id: number,
   payload: { role?: UserRole; is_active?: boolean },
-): Promise<AdminUserRow> {
+): Promise<AdminUserPatchResult> {
   const { data } = await api.patch(`/admin/users/${id}`, payload)
   return data
 }

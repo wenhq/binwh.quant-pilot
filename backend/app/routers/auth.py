@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
 from app.core.dependencies import get_current_user
@@ -7,7 +8,7 @@ from app.database import AsyncSessionLocal
 from app.models.system_setting import SystemSetting
 from app.models.user import User
 from app.schemas.auth import LoginRequest, RegisterRequest
-from app.services.auth.config import ACCESS_TOKEN_COOKIE, REFRESH_TOKEN_COOKIE
+from app.services.auth.config import ACCESS_TOKEN_COOKIE, REFRESH_TOKEN_COOKIE, REGISTRATION_OPEN_KEY, registration_open_value
 from app.services.auth.invitations import redeem_invitation
 from app.services.auth.security import (
     create_access_token,
@@ -41,8 +42,8 @@ async def register(request: Request, response: Response, body: RegisterRequest):
     async with AsyncSessionLocal() as session:
         # 1) 注册开关(键缺失=开放);邀请路径不受开关限制
         if not body.invite_token:
-            setting = await session.get(SystemSetting, "registration_open")
-            if setting and setting.setting_value != "true":
+            setting = await session.get(SystemSetting, REGISTRATION_OPEN_KEY)
+            if not registration_open_value(setting):
                 raise HTTPException(status_code=403, detail="注册已关闭,请使用邀请链接")
 
         # 2) 用户名唯一性预检(优先于兑换,失败不烧邀请)
@@ -66,16 +67,19 @@ async def register(request: Request, response: Response, body: RegisterRequest):
             is_active=True,
         )
         session.add(user)
-        await session.flush()  # 取 id,未提交
-
-        # 4) 邀请兑换(与插入同一事务;失败回滚,不残留半注册状态)
-        if body.invite_token:
-            redeemed = await redeem_invitation(session, body.invite_token, user.id)
-            if not redeemed:
-                await session.rollback()
-                raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
-
-        await session.commit()
+        try:
+            await session.flush()  # 取 id,未提交;撞 users.username 唯一索引在此暴露
+            # 4) 邀请兑换(与插入同一事务;失败回滚,不残留半注册状态)
+            if body.invite_token:
+                redeemed = await redeem_invitation(session, body.invite_token, user.id)
+                if not redeemed:
+                    await session.rollback()
+                    raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
+            await session.commit()
+        except IntegrityError:
+            # 并发注册同名:预检 SELECT 是快照读,唯一索引是最终防线,此处归一为业务 400
+            await session.rollback()
+            raise HTTPException(status_code=400, detail="用户名已存在") from None
         await session.refresh(user)
         return {"id": user.id, "username": user.username}
 

@@ -5,9 +5,6 @@ in-memory SQLite database, `client` guarantees the tables exist, and the autouse
 cleanup below empties the user-management tables after every test so each case
 starts clean.
 """
-import hashlib
-import secrets
-
 import pytest
 from sqlalchemy import delete, select
 
@@ -16,6 +13,10 @@ from app.models.invitation import Invitation
 from app.models.system_setting import SystemSetting
 from app.models.user import User
 from app.services.auth.security import hash_password
+from tests.conftest import get_invitation as _get_invitation
+from tests.conftest import hash_token as _hash_token
+from tests.conftest import make_token as _make_token
+from tests.conftest import seed_invitation as _seed_invitation
 
 
 @pytest.fixture(autouse=True)
@@ -36,56 +37,10 @@ async def _seed_user(username="testuser", password="testpass", role="user"):
         return user
 
 
-def _make_token():
-    return secrets.token_urlsafe(32)
-
-
-def _hash_token(token):
-    """与生产实现一致的哈希方式: SHA-256 hex(见 services/auth/invitations.py)."""
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-async def _seed_invitation(token, *, expires_at=None, used=False, revoked=False):
-    """插入邀请记录(自建创建者用户),返回 Invitation 行.默认 1 天后过期."""
-    from datetime import timedelta
-
-    from app.models.invitation import utcnow
-
-    async with AsyncSessionLocal() as session:
-        creator = User(username=f"invcreator-{secrets.token_hex(4)}", hashed_password="x")
-        session.add(creator)
-        await session.commit()
-        await session.refresh(creator)
-
-        inv = Invitation(
-            token_hash=_hash_token(token),
-            created_by=creator.id,
-            expires_at=expires_at or utcnow() + timedelta(days=1),
-        )
-        if used:
-            inv.used_by = creator.id
-            inv.used_at = utcnow()
-        if revoked:
-            inv.revoked_at = utcnow()
-        session.add(inv)
-        await session.commit()
-        await session.refresh(inv)
-        return inv
-
-
 async def _get_user(username):
     async with AsyncSessionLocal() as session:
         return (
             await session.execute(select(User).where(User.username == username))
-        ).scalar_one_or_none()
-
-
-async def _get_invitation(token):
-    async with AsyncSessionLocal() as session:
-        return (
-            await session.execute(
-                select(Invitation).where(Invitation.token_hash == _hash_token(token))
-            )
         ).scalar_one_or_none()
 
 
