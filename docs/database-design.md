@@ -78,20 +78,23 @@ erDiagram
     etfs                 ||--o{ etf_daily_klines    : "etf_id (ON DELETE CASCADE)"
     funds                ||--o{ fund_daily_klines   : "fund_id (ON DELETE CASCADE)"
     regime_runs          ||--o{ regime_states       : "run_id (ON DELETE CASCADE)"
+    users                ||--o{ invitations         : "created_by / used_by"
 ```
 
-物理外键仅以上五组。其余为**逻辑关联**（无外键约束）：
+物理外键仅以上六组。其余为**逻辑关联**（无外键约束）：
 
 - `instruments` — 独立全局代码目录，用 `code` 主键与四张元信息表按 code 对应，不持有任何 OHLCV 外键；
 - `indicator_values` — 用 `(asset_type, code)` 字符串组合对应元信息表，不设外键（原因见 4.2/设计意图）；
 - `import_errors` — 仅记录 `asset_type + code` 字符串，不指向任何表；
-- `users` — 完全独立，业务表不引用用户（单用户场景，无租户隔离需求）。
+- `system_settings` — 键值表，不引用任何表；
+- `users` — 业务表不引用用户（无租户隔离需求）；仅用户管理侧 `invitations.created_by/used_by` 外键指向 `users.id`（**无级联删除**：用户删除需先清理其邀请，见 3.15）。
 
 ### 2.2 表分组
 
 | 分组 | 表 | 职责 |
 |------|----|------|
-| 认证 | `users` | 注册用户与 bcrypt 口令哈希 |
+| 认证 | `users` | 注册用户、bcrypt 口令哈希与角色（admin/user） |
+| 用户管理 | `invitations` `system_settings` | 邀请注册链接（仅哈希）与运行时设置（注册开关） |
 | 行情·元信息 | `stocks` `indices` `etfs` `funds` | 四类标的的元信息与代码唯一性锚点 |
 | 行情·日线 | `stock_daily_klines` `index_daily_klines` `etf_daily_klines` `fund_daily_klines` | 各类标的的日级时间序列（OHLCV / 净值） |
 | 行情·注册表 | `instruments` | 跨资产类别的统一代码目录（code → 类型/市场/数据源/分类/跟踪关系） |
@@ -105,24 +108,25 @@ erDiagram
 
 ## 3. 表结构明细
 
-共 14 张表。列定义表格格式：**列名 | 类型 | 可空 | 默认 | 说明**。其中"默认"区分数据库默认（`DEFAULT xxx`，即 DDL 中真实存在）与 Python 侧默认（SQLAlchemy `default=`，仅 ORM insert 时生效，DDL 中无默认值）。
+共 16 张表。列定义表格格式：**列名 | 类型 | 可空 | 默认 | 说明**。其中"默认"区分数据库默认（`DEFAULT xxx`，即 DDL 中真实存在）与 Python 侧默认（SQLAlchemy `default=`，仅 ORM insert 时生效，DDL 中无默认值）。
 
 ### 3.1 users
 
-**用途**：注册用户账户。单用户自部署场景，通常仅一行。
-**追溯**：FR-AUTH-001（注册，用户名唯一约束支撑重名返回 400）、FR-AUTH-002（登录凭据校验）、FR-AUTH-003（bcrypt 哈希存储，NFR-SEC-002）。
+**用途**：注册用户账户与角色。个人平台场景，通常个位数行。
+**追溯**：FR-AUTH-001（注册，用户名唯一约束支撑重名返回 400）、FR-AUTH-002（登录凭据校验）、FR-AUTH-003（bcrypt 哈希存储，NFR-SEC-002）、FR-AUTH-011（角色）、FR-AUTH-012（首用户/存量回填为 admin）。
 
 | 列名 | 类型 | 可空 | 默认 | 说明 |
 |------|------|------|------|------|
 | id | INT AUTO_INCREMENT | 否 | — | 主键 |
 | username | VARCHAR(64) | 否 | — | 登录名，`UNIQUE`，有二级索引 |
 | hashed_password | VARCHAR(128) | 否 | — | bcrypt 加盐哈希（`$2b$` 前缀），绝不存明文 |
+| role | VARCHAR(16) | 否 | Python 侧 `user`；DDL 侧 `'user'`（`server_default`），存量库经迁移脚本回填 `'admin'` | 角色：`admin` / `user` |
 | is_active | TINYINT(1) | 否 | Python 侧 `True` | 是否启用（DDL 无默认值） |
 | created_at | DATETIME | 否 | `CURRENT_TIMESTAMP` | 创建时间，`server_default=func.now()` |
 
 - **主键**：`id`
 - **唯一键/索引**：`username`（UNIQUE + INDEX，由 `unique=True, index=True` 生成）
-- **关联**：无外键；token 不入库（JWT 经 httpOnly Cookie 下发，登出即清 Cookie，FR-AUTH-005）
+- **关联**：被 `invitations.created_by/used_by` 外键引用（无级联）；token 不入库（JWT 经 httpOnly Cookie 下发，登出即清 Cookie，FR-AUTH-005）
 - **外键表文件**：`backend/app/models/user.py`
 
 ### 3.2 stocks
@@ -391,6 +395,43 @@ erDiagram
 - **关联**：无外键（失败发生时目标行可能尚不存在）
 - **外键表文件**：`backend/app/models/import_log.py`
 
+### 3.15 invitations
+
+**用途**：邀请注册链接。管理员在后台生成，明文链接经聊天工具等手动送达被邀请人；仅存 token 哈希。
+**追溯**：FR-AUTH-013（凭邀请注册不受注册开关限制）、FR-AUTH-014（一次性/7 天有效/可撤销/哈希落库/原子兑换）。
+
+| 列名 | 类型 | 可空 | 默认 | 说明 |
+|------|------|------|------|------|
+| id | INT AUTO_INCREMENT | 否 | — | 主键 |
+| token_hash | VARCHAR(64) | 否 | — | token 的 SHA-256 hex；`UNIQUE` + 索引；明文 token 不落库，仅创建响应返回一次 |
+| note | VARCHAR(200) | 是 | NULL | 备注（邀请对象说明，便于管理员辨识） |
+| created_by | INT | 否 | — | 外键 → `users.id`（创建管理员），**无级联删除** |
+| created_at | DATETIME | 否 | Python 侧 `utcnow()` | 创建时间（naive UTC，见 4.6） |
+| expires_at | DATETIME | 否 | — | 过期时间，创建时按 `invitation_expire_days`（默认 7 天）计算；有索引 |
+| used_by | INT | 是 | NULL | 外键 → `users.id`（兑换用户） |
+| used_at | DATETIME | 是 | NULL | 兑换时间 |
+| revoked_at | DATETIME | 是 | NULL | 撤销时间；撤销操作幂等 |
+
+- **主键**：`id`
+- **唯一键/索引**：`token_hash`（UNIQUE + INDEX）；`expires_at`（索引）
+- **状态不落列**：展示状态由各时间列推导，优先级 已使用（`used_at`）> 已撤销（`revoked_at`）> 已过期（`expires_at`）> 待使用
+- **兑换原子性**：`UPDATE ... WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > :now` 检查影响行数，与用户 INSERT 同事务（REPEATABLE READ 下防并发双花）
+- **外键表文件**：`backend/app/models/invitation.py`
+
+### 3.16 system_settings
+
+**用途**：运行时可切换的系统设置键值表（当前仅注册开关）。键缺失时由调用方按默认值处理，免 seed。
+**追溯**：FR-AUTH-013（注册开关存 DB 而非环境变量：管理端运行时切换，无需重启）。
+
+| 列名 | 类型 | 可空 | 默认 | 说明 |
+|------|------|------|------|------|
+| setting_key | VARCHAR(64) | 否 | — | 主键；当前唯一键：`registration_open`（`"true"`/`"false"`，缺失视为开放） |
+| setting_value | VARCHAR(16) | 否 | — | 值 |
+| updated_at | DATETIME | 否 | Python 侧 `utcnow()` | 更新时间（`default` + `onupdate`） |
+
+- **主键**：`setting_key`
+- **外键表文件**：`backend/app/models/system_setting.py`
+
 ---
 
 ## 4. 关键设计决策
@@ -448,7 +489,8 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 ### 4.6 时区存储约定
 
-- 所有 `DATETIME` 列（`users.created_at`、`regime_runs.trained_at`、`import_errors.created_at/retried_at`）均为**无时区 naive 值**，由 `server_default=func.now()` 产生，即**数据库服务器时区**（RDS 实例时区，读取方须按同一时区解释）；
+- 存量表的 `DATETIME` 列（`users.created_at`、`regime_runs.trained_at`、`import_errors.created_at/retried_at`）均为**无时区 naive 值**，由 `server_default=func.now()` 产生，即**数据库服务器时区**（RDS 实例时区，读取方须按同一时区解释）；
+- **例外——用户管理三表**（`users.role` 之外的新列：`invitations.*`、`system_settings.updated_at`）：时间列由 **Python 写入 naive UTC**（`datetime.now(UTC)` 去时区），过期比较也用 Python 侧 `now()` 作绑定参数而非 SQL `NOW()`。原因：容器时区（Asia/Shanghai）、Python（UTC）与 RDS 时区三者并存，`expires_at` 若与 SQL `NOW()` 比较会产生数小时漂移；邀请有效期判定必须时钟一致（plan 2026-09-21-001 KTD11）。展示层拿到 ISO 字符串按"原样 UTC 值"解释；
 - 所有 `trade_date` 为 `DATE`，语义是**上海时区的交易日**（A 股日历，调度器按上海时间 15:05 触发同步，FR-DATA-010；周末跳过，节假日由"数据源无数据自然跳过"兜底，不建交易日历表）；
 - 数据导入侧（pandas `Timestamp`）统一在写入前转为 `date`，杜绝 datetime 带时区混入 DATE 列。
 
@@ -519,13 +561,13 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 ### 6.2 无迁移体系的现状与风险
 
-现状：schema 完全由 `init_db()` → `Base.metadata.create_all` 在应用启动时直建（`main.py` lifespan）。
+现状：schema 完全由 `init_db()` → `Base.metadata.create_all` 在应用启动时直建（`main.py` lifespan）。新增表随启动自动创建；**已有表的结构变更**仍无自动机制——用户管理功能（2026-09-21）为 `users.role` 提供了一次性幂等脚本 `backend/scripts/migrate_user_management.py`（create_all 同步新表 + 缺列时 `ALTER TABLE users ADD COLUMN role ...` 并回填存量用户为 admin），部署顺序为先停服执行脚本、再换镜像重启（见 deployment.md §5.2）。
 
-风险与影响（如实记录，未在本仓库修复）：
+风险与影响（如实记录，Alembic 正式化仍未实施）：
 
-- `create_all` 只**创建缺失的表**，不会对已存在的表做任何变更——ORM 加列/改类型/加索引后，线上库不会自动跟上，需要手工 `ALTER TABLE` 或 DROP 重建；
+- `create_all` 只**创建缺失的表**，不会对已存在的表做任何变更——ORM 加列/改类型/加索引后，线上库不会自动跟上，目前依赖"每个功能自带一次性脚本"的人工纪律；
 - 命名唯一约束（`uq_*_date`）若在线上手建时遗漏，ODKU 幂等导入会退化为普通 INSERT 并产生重复数据；
-- 无法回溯"哪个 schema 版本对应哪次发布"，多环境（开发/RDS）间易漂移；alembic 已安装但未初始化，补齐 `alembic init` + autogenerate 基线是低成本改进项。
+- 无法回溯"哪个 schema 版本对应哪次发布"，多环境（开发/RDS）间易漂移；补齐 `alembic init`（async 模板）+ autogenerate 基线仍是低成本改进项。
 
 ### 6.3 历史验证记录
 
@@ -540,5 +582,6 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 | 日期 | 说明 |
 |------|------|
+| 2026-09-21 | 用户管理功能：表数 14 → 16（新增 §3.15 `invitations`、§3.16 `system_settings`）；`users` 新增 `role` 列；ER 增 `users → invitations` 外键组、表分组新增"用户管理"；§4.6 补充用户管理表 naive UTC 时钟约定（KTD11）；§6.2 更新迁移现状（一次性脚本）。见 docs/plans/2026-09-21-001。 |
 | 2026-08-31 | 全面重写（对照 ORM 源码 + requirements.md 基线）。主要修正：① 驱动 asyncmy → aiomysql 0.3.2，连接串示例改为占位符并显式 `charset=utf8mb4`；② 修正 ER 说明中指向不存在的 `assets` 表的笔误（实际外键分别指向 stocks/indices/etfs/funds.id）；③ regime_runs/regime_states 由"Schema 预留不写入"更正为已由 `persist.py` 实际写入（save_states 先删后插覆盖式）；④ 列定义表格统一为"列名/类型/可空/默认/说明"，区分数据库默认与 Python 侧默认，补齐命名唯一约束 `uq_*`；⑤ 每表新增需求追溯（25 个 FR-ID）；⑥ 新增设计决策"为什么"（ODKU 幂等、分表 vs instruments、复权存储、软删除有无、字符集、时区）；⑦ 新增容量与性能估算、无迁移体系（create_all 直建）的现状与风险。 |
 | 2026-07-20 | 初版，从 ORM 模型整理并入库验证（14 张表）。 |

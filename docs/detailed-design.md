@@ -160,21 +160,35 @@ lifespan:
 | Router | 前缀 | 鉴权 | 内部要点 |
 | --- | --- | --- | --- |
 | `routers/health.py` | 无 | 公开 | 返回 `{"status": "ok"}`，供容器 healthcheck 与编排探活（AC-08/AC-10） |
-| `routers/auth.py` | `/auth` | 4 公开 + `/me` 需登录 | `_set_cookie` 统一写 Cookie（HttpOnly + SameSite=Lax + `secure=settings.cookie_secure`）；refresh 只滚动 access_token 不轮换 refresh_token；logout 幂等 delete_cookie |
+| `routers/auth.py` | `/auth` | 4 公开 + `/me` 需登录 | `_set_cookie` 统一写 Cookie（HttpOnly + SameSite=Lax + `secure=settings.cookie_secure`）；refresh 只滚动 access_token 不轮换 refresh_token；logout 幂等 delete_cookie；register 受注册开关/邀请门控（FR-AUTH-013/014） |
+| `routers/admin.py` | `/admin` | 路由级 `require_admin` | 用户列表/改角色/启停（组合结果最后管理员保护）、邀请创建/列表/撤销（哈希落库、状态推导）、注册开关读写；全部端点已认证非 admin → 403（FR-AUTH-011~018） |
 | `routers/data.py` | `/data` | 路由级 | `sync_stock` 自动注册标的信息 + 逐行 `session.merge` upsert（历史路径，TD-08）；`import/batch`、`import/retry` 以 `asyncio.create_task` 后台执行并存入模块级 `_bg_tasks` dict；`import/progress` 读 importer 进程内单例 |
 | `routers/indicators.py` | `/indicators` | 路由级 | `_load_indicators`（读 indicator_values 缓存）与 `_load_klines`（读 K 线 + 现场复权）双通道；`/all` 按 trade_date 把两路数据 merge 成宽行；实时路径参数（fast/slow/period…）仅在 `source: "realtime"` 生效，db 路径回显但不生效 |
 | `routers/market_regime.py` | `/market_regime` | 路由级 | `train/{market}` 校验 `market in ("A","HK")` 否则 400；pipeline import 全部延迟在 handler/任务函数内执行（可选加载）；`states/{market}` 取 `trained_at desc limit 1` 的最新 run 再取其状态序列 |
 
-`core/dependencies.py::get_current_user(request) -> User`：取 `ACCESS_TOKEN_COOKIE` → `decode_token`（失败映射 `ValueError`）→ 按 `sub` 回查 `users` 表并校验 `is_active`；三种失败分别返回 401 `未认证` / `无效凭证` / `用户无效`。注意它自建 `AsyncSessionLocal` 会话而非复用请求级依赖。
+`core/dependencies.py::get_current_user(request) -> User`：取 `ACCESS_TOKEN_COOKIE` → `decode_token`（失败映射 `ValueError`）→ 按 `sub` 回查 `users` 表并校验 `is_active`；三种失败分别返回 401 `未认证` / `无效凭证` / `用户无效`。注意它自建 `AsyncSessionLocal` 会话而非复用请求级依赖。`require_admin(current_user = Depends(get_current_user))`：链式复用该依赖，`role != "admin"` → 403 `需要管理员权限`；角色存 DB 不进 JWT，故降级/停用即时生效（FR-AUTH-011/016）。
 
 #### 3.1.1 routers/auth.py 内部实现
 
 - `_set_cookie(response, name, value, max_age)`：唯一的写 Cookie 出口——`httponly=True`、`samesite="lax"`、`secure=settings.cookie_secure`、`path="/"`；Cookie 名取自 `services/auth/config.py` 两个常量；Max-Age 与 token exp 同源（`settings.access_token_expire_minutes*60` / `refresh_token_expire_days*86400`）；
-- `register`：用户名查重 → 400 `用户名已存在`；成功 201 返回 UserInfo，**不自动登录**（FR-AUTH-001，前端随后跳 login）；
-- `login`：`verify_password` 失败 → 400 `用户名或密码错误`（文案刻意不区分"无此用户/密码错"，FR-AUTH-002；400 而非 401 的原因见 TD-03）；成功签双 token + set_cookie ×2 + UserInfo（FR-AUTH-006）；
+- `register`：判定顺序（FR-AUTH-013/014）——①未带 `invite_token` 时查 `system_settings.registration_open`（键缺失=开放），关闭 → 403 `注册已关闭,请使用邀请链接`；②用户名查重 → 400 `用户名已存在`（先于兑换，重名失败不消耗邀请）；③角色：邀请路径一律 `user`，非邀请且 users 表为空 → `admin`（首用户引导，FR-AUTH-012）；④邀请原子兑换（条件 UPDATE 查 rowcount）+ 用户插入同一事务，失败整体回滚 → 400 `邀请链接无效或已过期`（统一文案不区分原因）；成功 201，**不自动登录**（FR-AUTH-001）；请求体 `role`/`is_active` 字段被 pydantic 模型忽略（防提权，FR-AUTH-018）；
+- `login`：`verify_password` 失败 → 400 `用户名或密码错误`（文案刻意不区分"无此用户/密码错"，FR-AUTH-002；400 而非 401 的原因见 TD-03）；密码正确但 `is_active=false` → 403 `账号已被禁用`（FR-AUTH-015）；成功签双 token + set_cookie ×2（FR-AUTH-006）；
 - `refresh`：校验 refresh_token Cookie（缺失/无效 → 401 `未认证`）→ 只滚动签发新 access_token 并 set_cookie；**refresh_token 不轮换**（前端 Cookie 未过期期间可无限续期，FR-AUTH-005）；
 - `logout`：`delete_cookie` ×2（带与写入时一致的 path/secure 参数才能真正删除），幂等（FR-AUTH-005）；
-- `/me`：端点级 `Depends(get_current_user)`，返回 UserInfo——前端 `restoreSession` 的唯一数据源（FR-AUTH-004）。
+- `/me`：端点级 `Depends(get_current_user)`，返回 `{id, username, is_active, role}`——前端 `restoreSession` 的唯一数据源，role 为前端角色状态的唯一权威（FR-AUTH-004/016）。
+
+#### 3.1.5 routers/admin.py 内部实现
+
+router 级 `dependencies=[Depends(require_admin)]` 整体守卫（FR-AUTH-011）；创建邀请的 handler 另以端点参数 `Depends(require_admin)` 取返回值作 `created_by`（FastAPI 同请求内依赖缓存，不重复查库）。
+
+| 端点 | 内部要点 |
+| --- | --- |
+| `GET /users` | 全量按 id 升序；响应不含 `hashed_password` |
+| `PATCH /users/{id}` | 404 未知 id；`AdminUserUpdateRequest{role?, is_active?}` 两字段均可选、可组合；**最后管理员保护按组合结果判定**——目标当前是 active admin 且修补后不再是 → 统计排除目标后的其他 active admin 数，为 0 → 400 `系统至少需要保留一名管理员`（覆盖自我降级/停用）；空 body 原值返回 200 |
+| `POST /invitations` | `services/auth/invitations.create_invitation`：`secrets.token_urlsafe(32)` 生成 → SHA-256 hex 落库（唯一索引）→ `expires_at = utcnow() + invitation_expire_days`；**明文 token 仅创建响应出现一次** |
+| `GET /invitations` | 按 id 倒序；`status` 为推导值（已使用 > 已撤销 > 已过期 > 待使用，比较用 Python naive UTC）；响应不含 token/token_hash |
+| `POST /invitations/{id}/revoke` | 幂等：已用/已撤销原样返回 200；未知 id → 404 `邀请不存在` |
+| `GET/PATCH /settings` | `registration_open` 读写（system_settings 单键 upsert）；PATCH 请求模型仅声明该键，其余被 pydantic 忽略 |
 
 #### 3.1.2 routers/data.py 内部实现
 
@@ -207,6 +221,10 @@ lifespan:
   - `pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")`；`hash_password` / `verify_password`（FR-AUTH-003，NFR-SEC-002）。bcrypt 钉在 `>=4.0.1,<4.1`（4.1+ 移除 `__about__`，passlib 1.7.4 读版本会报错，pyproject 有注释）；
   - `create_access_token(username)` / `create_refresh_token(username)`：claims 均为 `{"sub", "exp"}`，HS256，`exp` 用 `datetime.now(UTC).timestamp()` 手工计算；两 token 无 `typ` 区分（TD-02）；
   - `decode_token(token) -> dict`：`jwt.decode` 失败把 `JWTError` 归一为 `ValueError`，调用方只捕一种异常。
+- `invitations.py`（用户管理，FR-AUTH-014）：
+  - `generate_token()`（`secrets.token_urlsafe(32)`，256 bit 熵）/ `hash_token()`（SHA-256 hex；高熵 token 不需加盐，也不用 bcrypt——慢哈希是为低熵秘密设计的）；
+  - `create_invitation` / `list_invitations` / `invitation_status`（状态推导：已使用 > 已撤销 > 已过期 > 待使用）/ `revoke_invitation`（幂等）；
+  - `redeem_invitation(session, token, user_id)`：条件 `UPDATE ... WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > :now`（now 为 Python 绑定参数，KDD 见 4.6 时区约定）检查 rowcount==1，防 REPEATABLE READ 下并发双花；须与用户 INSERT 同事务调用。
 
 ### 3.3 services/data/base —— 数据源契约
 
@@ -349,6 +367,7 @@ run_pipeline(session, market):
 | `scripts/run_regime.py` | CLI 触发单市场或全部训练 | 与 API 同一 pipeline 入口 |
 | `scripts/backfill_indicators.py` | 存量 K 线指标回填（ETF forward / index none） | 与 scheduler `_recalc_indicators` 逻辑同构（代码有重复，可接受） |
 | `scripts/fix_etf_history.py` | 一次性修复：仅重导有完整历史的 ETF | 历史运维脚本，保留备查 |
+| `scripts/migrate_user_management.py` | 一次性迁移：create_all 建用户管理新表 + users 补 `role` 列并回填存量用户为 admin | 幂等可重复执行；部署顺序"先脚本后镜像"见 deployment.md §5.2（2026-09-21 用户管理功能） |
 
 ## 4. 前端设计
 
@@ -378,12 +397,13 @@ Vue 3.4（`<script setup>` + Composition API）、TypeScript 5.6、Vite 5、Ant 
 App.vue (ConfigProvider zhCN)
 └── RouterView
     ├── views/Login.vue            # /login（公开）
-    ├── views/Register.vue         # /register（公开）
+    ├── views/Register.vue         # /register（公开，支持 ?invite= 邀请参数）
     └── components/PrivateRoute.vue  # "/" —— 布局 + 组件级保护
         └── RouterView
             ├── views/Dashboard.vue      # /        市场状态仪表盘
             ├── views/EtfView.vue        # /etf     ETF 列表 + 展开 K 线
-            └── views/IndicatorView.vue  # /indicators  指标图表
+            ├── views/IndicatorView.vue  # /indicators  指标图表
+            └── views/AdminView.vue      # /admin   用户管理（组件内二次守卫，仅 admin）
 ```
 
 | Hash 路径 | name | 组件 | 保护方式 |
@@ -393,6 +413,7 @@ App.vue (ConfigProvider zhCN)
 | `/#/` | Dashboard | `views/Dashboard.vue` | PrivateRoute 包裹 |
 | `/#/etf` | Etf | `views/EtfView.vue` | PrivateRoute 包裹 |
 | `/#/indicators` | Indicators | `views/IndicatorView.vue` | PrivateRoute 包裹 |
+| `/#/admin` | Admin | `views/AdminView.vue` | PrivateRoute 包裹 + AdminView 内 admin 角色二次守卫 |
 
 `createWebHashHistory()`：路由切换不产生真实 HTTP 请求，nginx 无需 history 回退即可工作（FR-FE-006）；`nginx.conf` 仍保留 `try_files ... /index.html` 兜底。
 
@@ -403,7 +424,7 @@ App.vue (ConfigProvider zhCN)
 1. `router/index.ts` 把 PrivateRoute 注册为 `/` 路径的**布局组件**，三个业务页面是它的 children——访问任何受保护页面都必须先渲染 PrivateRoute；
 2. PrivateRoute `onMounted` 调 `restoreSession()`（`GET /auth/me` 恢复会话，§4.4）；
 3. 渲染三态：`!authState.initialized` → 全屏 `<a-spin>`（防闪烁）；已登录 → 渲染侧边栏 Layout + `<router-view />`（业务页面）；未登录 → 渲染 `<a-result status="403" title="未授权" sub-title="请先登录">` + "去登录"按钮——**不渲染业务内容**（FR-AUTH-009），并顺带承担了侧边栏/顶栏布局职责（frontend-design.md 中引用的 `views/Home.vue` 不存在，布局就住在 PrivateRoute 里）；
-4. 菜单 `selectedKeys` 由 `route.name` 推导；登出调 `logout()` 清 Cookie 后跳 `/#/login`。
+4. 菜单 `selectedKeys` 由 `route.name` 推导（含 Admin 分支）；"用户管理"菜单项以 `v-if="authState.user?.role === 'admin'"` 条件渲染（FR-AUTH-017），非 admin 不渲染入口；登出调 `logout()` 清 Cookie 后跳 `/#/login`。
 
 效果与守卫等价：未登录看不到受保护页面内容；但保护发生在组件渲染层而非导航层，子页面挂载前状态已就绪（initialized 门控），无"页面闪现再跳走"问题。代价：若未来新增顶层受保护路由而忘记挂到 PrivateRoute 下，会绕过保护（守卫的集中式声明无此风险）。
 
@@ -439,17 +460,19 @@ export function setUser(user) / clearUser()
 
 | 模块 | 封装的端点 | 备注 |
 | --- | --- | --- |
-| `api/auth.ts` | login / register / getMe / logout | 函数签名 `(username, password)`，密码不出现在 URL/日志 |
+| `api/auth.ts` | login / register / getMe / logout | register 支持可选 `invite_token`（邀请链接 `?invite=` 参数，FR-AUTH-013/014） |
+| `api/admin.ts` | `GET /admin/users`、`PATCH /admin/users/{id}`、`POST /admin/invitations`、`GET /admin/invitations`、`POST /admin/invitations/{id}/revoke`、`GET /admin/settings`、`PATCH /admin/settings` | 用户管理页专用（FR-AUTH-011~018） |
 | `api/etf.ts` | `GET /data/etfs`、`GET /data/etf/{code}/daily?limit=` | ETF 列表与展开 K 线 |
 | `api/marketRegime.ts` | `GET /market_regime/states/{market}?limit=2000`、`GET /data/index/{code}/daily?limit=` | 状态序列默认拉 2000 条以覆盖 K 线窗口 |
 | `api/indicators.ts` | `GET /indicators/{assetType}/{code}/all?limit=&adjust_mode=` | `AllIndicatorsResponse` 未声明后端实际返回的 `source`/`keltner_*`/`atr` 字段（契约偏差，api-design 6.4 已记录，TD-12 一并跟踪） |
 | 拦截器 | `POST /auth/refresh` | 唯一隐式调用方 |
 
-类型定义：`types/auth.ts`（UserInfo）、`types/market.ts`（RegimeState/RegimeResponse/Kline/KlineResponse）。
+类型定义：`types/auth.ts`（UserInfo 含 `role`、AdminUserRow/InvitationRow/AdminSettings 等管理类型）、`types/market.ts`（RegimeState/RegimeResponse/Kline/KlineResponse）。
 
 ### 4.7 views
 
-- **Login.vue / Register.vue**：受控表单 + 前置非空校验；Register 多一步两次密码一致性校验；成功分别跳 `/#/`（login 内不 setUser——由 PrivateRoute 的 restoreSession 兜底拉取）与 `/#/login`；失败展示后端 `response.data.detail`。
+- **Login.vue / Register.vue**：受控表单 + 前置非空校验；Register 多一步两次密码一致性校验，并读取 `route.query.invite` 随注册提交（有值时展示"邀请注册"提示条，FR-AUTH-013）；成功分别跳 `/#/login`（注册）与 `/#/`（login 内不 setUser——由 PrivateRoute 的 restoreSession 兜底拉取）；失败展示后端 `response.data.detail`。
+- **AdminView.vue**（FR-AUTH-017）：组件级二次守卫——`authState.user?.role !== 'admin'` 渲染 `a-result 403`（服务端 `require_admin` 才是权威，此处仅 UX）；三标签页：用户管理（a-table `#bodyCell` 内联角色 `a-select` 与启停 `a-switch`，乐观更新失败重拉回滚；**对自己一行的操作先 `Modal.confirm`，成功后调 `getMe()`+`setUser()` 刷新本地角色**，自我降级后菜单即时消失）；邀请管理（创建弹窗 → 一次性完整链接弹窗 `${origin}/#/register?invite=<token>` + 复制按钮，`navigator.clipboard` 不可用时回退 `execCommand`；状态 `a-tag` 按推导值着色；撤销带确认）；注册设置（开关直读直写 settings）。
 - **Dashboard.vue**（FR-FE-002/003）：`activeMarket`（A/HK）切换；`Promise.all` 并行拉状态序列与主指数 K 线（A→`000001` 上证综指，HK→`HSI`），各自 `catch(() => null)` 容错（无训练记录时显示 Empty 提示"需先训练"）；摘要卡片四项（当前状态 Tag / 状态概率 / 训练时间 / 算法）；**bands computed** 是着色核心——把状态序列按 `state_label` 连续段折叠成 `{from, to, state}` 区间，且仅保留与 K 线日期有交集的段，另算 `bandsCoverage` 覆盖率 Tag（0 时提示"状态与 K 线日期未重叠"）。注意 `stateLabelMap` 只映射 0/1，K=3 时 label=2 显示为"状态2"且无色（TD-10 的前端侧表现）。
 - **EtfView.vue**（FR-FE-004）：a-table（代码/名称/跟踪标的/最新收盘/涨跌幅，pageSize 20）；行展开懒加载——`onExpand` 时 `getEtfKlines(code)` 并缓存进 `expandedKlines` Map，展开行内渲染 `KlineChart`（无状态着色 bands）；加载失败回滚展开态。类型瑕疵：`Set<number>`/`Map<number, ...>` 实际以 string code 为键（TD-12）。
 - **IndicatorView.vue**（FR-FE-005）：资产类型（etf/index/stock）/代码输入/复权模式三选择器 + MACD/RSI/BOLL 三开关；`watch([assetType, code, adjustMode])` 触发重查；默认 `etf 510300 forward limit=120`；数据喂给 `IndicatorChart`。
@@ -509,8 +532,9 @@ flowchart TD
 
 | 端点组 | 鉴权声明位置 | 未登录行为 |
 | --- | --- | --- |
-| `POST /auth/login` / `register` / `refresh` / `logout` | 公开（无依赖） | 可访问 |
+| `POST /auth/login` / `register` / `refresh` / `logout` | 公开（register 行为受注册开关/邀请门控） | 可访问 |
 | `GET /auth/me` | 端点级 `Depends(get_current_user)` | 401 |
+| `/admin/**`（7 端点） | router 级 `dependencies=[Depends(require_admin)]` | 401；已登录非 admin → 403 `需要管理员权限`（角色存 DB，降级/停用即时生效，FR-AUTH-011） |
 | `/data/**`（9 端点） | router 级 `dependencies=[...]` | 401 |
 | `/indicators/**`（6 端点） | router 级 | 401 |
 | `/market_regime/**`（4 端点） | router 级 | 401 |
@@ -528,6 +552,7 @@ flowchart TD
 | `JWT_ALGORITHM` | jwt_algorithm | `HS256` | 同上 |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | access_token_expire_minutes | `15` | access token exp + Cookie Max-Age（NFR-SEC-005） |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | refresh_token_expire_days | `7` | refresh token exp + Cookie Max-Age |
+| `INVITATION_EXPIRE_DAYS` | invitation_expire_days | `7` | 邀请链接有效期天数（FR-AUTH-014；注册开关存 DB `system_settings` 表，不走环境变量） |
 | `COOKIE_SECURE` | cookie_secure | `False` | `_set_cookie` 的 secure（FR-AUTH-008；https 时置 true） |
 | `CORS_ORIGINS` | cors_origins | `http://localhost:5173` | `cors_origin_list` property（逗号分隔）→ CORSMiddleware |
 | `GS_API_KEY` | gs_api_key | `None` | guosen_client（缺失时该源直接 `GuosenError`） |
@@ -565,12 +590,12 @@ flowchart TD
 
 ### 5.5 测试策略与布局
 
-**131 个用例 / 18 个文件**（`backend/tests/`，`asyncio_mode = "auto"`，pyproject 配置）：
+**165 个用例 / 19 个文件**（`backend/tests/`，`asyncio_mode = "auto"`，pyproject 配置）：
 
 | 域 | 文件（用例数） | 小计 |
 | --- | --- | --- |
-| 认证 | test_auth_security(4)、test_auth_router(10)、test_protected_routes(6) | 20 |
-| 模型 | test_models(7) | 7 |
+| 认证 | test_auth_security(4)、test_auth_router(18)、test_admin_router(21)、test_protected_routes(6) | 49 |
+| 模型 | test_models(12) | 12 |
 | 指标 | test_indicators(10)、test_indicators_all(1，锁定 /all 实时路径 keltner/atr 回归) | 11 |
 | 数据层 | test_sources(15)、test_baostock_source(14)、test_registry(8)、test_universe(6)、test_importer(4) | 47 |
 | 状态识别 | test_features(10)、test_evaluation(8)、test_clustering(8)、test_reduce(6)、test_classifier(6)、test_persist(5)、test_pipeline(3) | 46 |
@@ -762,7 +787,7 @@ stateDiagram-v2
 ## 9. 已知技术债与改进方向
 
 **TD-01 无 alembic 迁移体系（影响：高 / 优先级：高）**
-schema 由 `init_db()` 的 `create_all` 直建，只建缺失表、不改既有表；ORM 加列/改类型后线上库不会跟随，需手工 ALTER；手建表漏掉 `uq_*_date` 唯一键会令 ODKU 幂等静默失效（KDD-12 的风险面）。alembic 1.13.3 已在 requirements 中但仅剩空 `backend/alembic/` 目录。建议：初始化 alembic + autogenerate 基线，纳入发布流程（database-design 6.2 同步记录）。
+schema 由 `init_db()` 的 `create_all` 直建，只建缺失表、不改既有表；ORM 加列/改类型后线上库不会跟随，需手工 ALTER；手建表漏掉 `uq_*_date` 唯一键会令 ODKU 幂等静默失效（KDD-12 的风险面）。alembic 1.13.3 已在 requirements 中但仅剩空 `backend/alembic/` 目录。建议：初始化 alembic + autogenerate 基线，纳入发布流程（database-design 6.2 同步记录）。**处置注记（2026-09-21）**：用户管理功能以过渡方式绕开——`scripts/migrate_user_management.py` 一次性幂等脚本补 `users.role` 并回填 admin（部署顺序"先脚本后镜像"见 deployment.md §5.2）；"每功能自带一次性脚本"只是止血，alembic 正式化仍是本债的完整解。
 
 **TD-02 token claims 无 `typ`，access/refresh 校验层面可互换（影响：中 / 优先级：中）**
 两类 token 同为 `{"sub","exp"}` + 同密钥 HS256：refresh token 能通过 `get_current_user`，access token 也能通过 `/auth/refresh`。15 分钟/7 天生命周期差下风险可控。建议：claims 加 `"typ": "access"/"refresh"`，decode 侧断言；与 KDD-03 的撤销列表议题一并规划。
@@ -810,4 +835,5 @@ package.json 无 test/lint 脚本，NFR-MAINT-002"前端最低限度验收清单
 
 | 日期 | 说明 |
 | --- | --- |
+| 2026-09-21 | 用户管理功能：§3.1 路由表新增 admin router 与 require_admin、§3.1.1 register/login/me 行为更新、新增 §3.1.5 admin 内部实现、§3.2 增 invitations 服务、§3.14 增迁移脚本；§4 前端增 AdminView/管理菜单/api.admin.ts、Register 邀请参数；§5.1 鉴权矩阵增 `/admin/**` 行、§5.2 增 `INVITATION_EXPIRE_DAYS`、§5.5 测试计数 131→165（19 文件）；§9 TD-01 增处置注记。见 docs/plans/2026-09-21-001。 |
 | 2026-08-31 | 初版：基于代码现状逆向撰写，覆盖后端 5 域 24 子模块 + 前端全部视图/api 模块；含 4 张 mermaid 图（系统组件图、认证安全链路图、每日同步时序图、熔断状态机）、12 条 KDD、12 条技术债。**吸收并取代 `docs/frontend-design.md`**（该文件同日删除），并纠正其两处错误（不存在的 views/Home.vue、PrivateRoute 误述为路由守卫）。 |

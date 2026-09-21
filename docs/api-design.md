@@ -14,13 +14,14 @@ date: 2026-08-31
 - **统一前缀**：所有业务路由挂载在 `/api` 前缀下，由 `backend/app/main.py` 统一 `include_router(..., prefix="/api")`。
 - **数据格式**：请求体与响应体均为 `application/json`；认证凭证不走请求体/请求头，走 httpOnly Cookie（见第 2 节）。
 - **部署拓扑与同源**：生产环境由 frontend 容器内 nginx 将 `/api/` 同源反向代理至 `http://backend:8000/api/`（`frontend/nginx.conf`），前后端同源、无跨域（FR-DEPLOY-004）；开发环境由 Vite dev server 将 `/api` 代理至 `http://localhost:8000`（`frontend/vite.config.ts`）。
-- **端点总数**：22 个 —— health 1 + auth 5 + data 8 + indicators 4 + market_regime 4。
+- **端点总数**：29 个 —— health 1 + auth 5 + admin 7 + data 8 + indicators 4 + market_regime 4。
 - **后端技术栈**：FastAPI + SQLAlchemy 2.x (async) + MySQL；市场状态识别管线（hmmlearn）为可选加载，仅影响训练端点可用性，不影响查询端点（FR-REGIME-007）。
 
 | 模块 | 路由文件 | 路由级前缀 | 端点数 |
 | --- | --- | --- | --- |
 | 健康检查 | `backend/app/routers/health.py` | 无 | 1 |
 | 用户认证 | `backend/app/routers/auth.py` | `/auth` | 5 |
+| 用户管理 | `backend/app/routers/admin.py` | `/admin` | 7 |
 | 行情数据 | `backend/app/routers/data.py` | `/data` | 8 |
 | 技术指标 | `backend/app/routers/indicators.py` | `/indicators` | 4 |
 | 市场状态 | `backend/app/routers/market_regime.py` | `/market_regime` | 4 |
@@ -34,6 +35,7 @@ date: 2026-08-31
 - 两种 token 的 claims 结构相同：`{"sub": "<username>", "exp": <unix 时间戳>}`；二者仅靠 Cookie 名与有效期区分，无 `typ` 类型声明（见 5.5 节设计决策说明）。
 - 密码使用 bcrypt 加盐哈希存储（`passlib CryptContext`），任何接口不回传口令或哈希（FR-AUTH-003）。
 - 鉴权实现：`backend/app/core/dependencies.py::get_current_user` 从请求 Cookie 取 `access_token`，解码得 `sub` 后回查 `users` 表并校验 `is_active`；任一环节失败返回 `401 {"detail": ...}`。data / indicators / market_regime 三个 router 以路由级依赖 `dependencies=[Depends(get_current_user)]` 整体要求登录（FR-AUTH-007）。
+- 角色鉴权（FR-AUTH-011）：admin 路由以 `dependencies=[Depends(require_admin)]` 整体守卫；`require_admin` 链式依赖 `get_current_user`，角色存 `users.role`（不进 JWT），每请求现查——角色变更与停用即时生效。已认证但非 admin 统一返回 `403 {"detail": "需要管理员权限"}`；**401 仅用于凭证问题**（前端 axios 拦截器仅对 401 触发刷新，403 直接落到页面错误展示）。
 
 ### 2.2 双 token 认证时序
 
@@ -78,32 +80,39 @@ Cookie 写入逻辑：`backend/app/routers/auth.py::_set_cookie`；Cookie 常量
 
 ### 2.4 鉴权矩阵总表
 
-标注"需登录"者经 `get_current_user` 校验 access_token Cookie；"公开"端点不校验。该矩阵为 FR-AUTH-007 与验收标准 AC-02 的接口侧落地。
+标注"需登录"者经 `get_current_user` 校验 access_token Cookie；"公开"端点不校验；"需管理员"者经 `require_admin`（登录 + admin 角色，非 admin 403）。该矩阵为 FR-AUTH-007/011 与验收标准 AC-02/AC-13 的接口侧落地。
 
 | # | 方法 | 路径 | 鉴权 |
 | --- | --- | --- | --- |
 | 1 | GET | `/api/health` | 公开 |
-| 2 | POST | `/api/auth/register` | 公开 |
+| 2 | POST | `/api/auth/register` | 公开（行为受注册开关与邀请门控，FR-AUTH-013/014） |
 | 3 | POST | `/api/auth/login` | 公开 |
 | 4 | POST | `/api/auth/refresh` | 公开（凭 refresh_token Cookie 换新 access_token） |
 | 5 | POST | `/api/auth/logout` | 公开（幂等清除 Cookie） |
 | 6 | GET | `/api/auth/me` | 需登录 |
-| 7 | POST | `/api/data/sync/{stock_code}` | 需登录 |
-| 8 | GET | `/api/data/stock/{stock_code}/daily` | 需登录 |
-| 9 | POST | `/api/data/import/batch` | 需登录 |
-| 10 | POST | `/api/data/import/retry` | 需登录 |
-| 11 | GET | `/api/data/import/progress` | 需登录 |
-| 12 | GET | `/api/data/index/{index_code}/daily` | 需登录 |
-| 13 | GET | `/api/data/etf/{etf_code}/daily` | 需登录 |
-| 14 | GET | `/api/data/etfs` | 需登录 |
-| 15 | GET | `/api/indicators/{asset_type}/{code}/macd` | 需登录 |
-| 16 | GET | `/api/indicators/{asset_type}/{code}/rsi` | 需登录 |
-| 17 | GET | `/api/indicators/{asset_type}/{code}/boll` | 需登录 |
-| 18 | GET | `/api/indicators/{asset_type}/{code}/all` | 需登录 |
-| 19 | POST | `/api/market_regime/train/{market}` | 需登录 |
-| 20 | POST | `/api/market_regime/train_all` | 需登录 |
-| 21 | GET | `/api/market_regime/states/{market}` | 需登录 |
-| 22 | GET | `/api/market_regime/runs/{market}` | 需登录 |
+| 7 | GET | `/api/admin/users` | 需管理员 |
+| 8 | PATCH | `/api/admin/users/{user_id}` | 需管理员 |
+| 9 | POST | `/api/admin/invitations` | 需管理员 |
+| 10 | GET | `/api/admin/invitations` | 需管理员 |
+| 11 | POST | `/api/admin/invitations/{invitation_id}/revoke` | 需管理员 |
+| 12 | GET | `/api/admin/settings` | 需管理员 |
+| 13 | PATCH | `/api/admin/settings` | 需管理员 |
+| 14 | POST | `/api/data/sync/{stock_code}` | 需登录 |
+| 15 | GET | `/api/data/stock/{stock_code}/daily` | 需登录 |
+| 16 | POST | `/api/data/import/batch` | 需登录 |
+| 17 | POST | `/api/data/import/retry` | 需登录 |
+| 18 | GET | `/api/data/import/progress` | 需登录 |
+| 19 | GET | `/api/data/index/{index_code}/daily` | 需登录 |
+| 20 | GET | `/api/data/etf/{etf_code}/daily` | 需登录 |
+| 21 | GET | `/api/data/etfs` | 需登录 |
+| 22 | GET | `/api/indicators/{asset_type}/{code}/macd` | 需登录 |
+| 23 | GET | `/api/indicators/{asset_type}/{code}/rsi` | 需登录 |
+| 24 | GET | `/api/indicators/{asset_type}/{code}/boll` | 需登录 |
+| 25 | GET | `/api/indicators/{asset_type}/{code}/all` | 需登录 |
+| 26 | POST | `/api/market_regime/train/{market}` | 需登录 |
+| 27 | POST | `/api/market_regime/train_all` | 需登录 |
+| 28 | GET | `/api/market_regime/states/{market}` | 需登录 |
+| 29 | GET | `/api/market_regime/runs/{market}` | 需登录 |
 
 ## 3. 通用约定
 
@@ -117,10 +126,11 @@ Cookie 写入逻辑：`backend/app/routers/auth.py::_set_cookie`；Cookie 常量
 
 | 状态码 | 语义 | 本系统典型触发场景 |
 | --- | --- | --- |
-| 400 | 请求语义错误 / 业务规则拒绝 | 用户名重复注册；用户名或密码错误；`asset_type` 取值非法；`train` 的 market 非 A/HK |
+| 400 | 请求语义错误 / 业务规则拒绝 | 用户名重复注册；用户名或密码错误；邀请链接无效或已过期（统一表述，不区分过期/已用/已撤销）；唯一 admin 自我降级或停用（`"系统至少需要保留一名管理员"`）；`asset_type` 取值非法；`train` 的 market 非 A/HK |
 | 401 | 未认证或凭证无效 | 缺少/过期/伪造 access_token（`"未认证"` / `"无效凭证"` / `"用户无效"`）；refresh_token 缺失或无效 |
-| 404 | 资源不存在 | 标的代码不在库（`"Stock not found"` / `"Index not found"` / `"ETF not found"`）；无 K 线数据（`"No kline data"`）；该市场无训练记录（`"无 {market} 的 run"`） |
-| 422 | 请求参数校验失败（FastAPI/pydantic） | query 参数类型不符（如 `limit=abc`）、请求体缺字段。响应体为 `{"detail": [{"loc": [...], "msg": "...", "type": "..."}]}` |
+| 403 | 已认证但权限不足 / 账号被禁用 | 非 admin 访问 `/api/admin/*`（`"需要管理员权限"`）；注册开关关闭且无有效邀请（`"注册已关闭,请使用邀请链接"`）；禁用账号尝试登录（`"账号已被禁用"`） |
+| 404 | 资源不存在 | 标的代码不在库（`"Stock not found"` / `"Index not found"` / `"ETF not found"`）；无 K 线数据（`"No kline data"`）；该市场无训练记录（`"无 {market} 的 run"`）；admin 修改/撤销的目标不存在（`"用户不存在"` / `"邀请不存在"`） |
+| 422 | 请求参数校验失败（FastAPI/pydantic） | query 参数类型不符（如 `limit=abc`）、请求体缺字段、`role` 非 admin/user 取值。响应体为 `{"detail": [{"loc": [...], "msg": "...", "type": "..."}]}` |
 | 500 | 服务端错误 | 数据源抓取异常、同步训练管线失败（detail 为 `PipelineResult.error`）、指标实时回退路径未捕获异常 |
 
 ### 3.3 分页约定
@@ -167,18 +177,23 @@ Cookie 写入逻辑：`backend/app/routers/auth.py::_set_cookie`；Cookie 常量
 ```typescript
 // 请求体（长度约束：username 2-64，password 6-128，超限 422）
 interface LoginRequest    { username: string; password: string }
-interface RegisterRequest { username: string; password: string }
-// schemas 中另定义 UserResponse { id: number; username: string; is_active: boolean }
-// 注意：/auth/me 实际返回的是同构 dict（字段一致），未经由该模型序列化
+interface RegisterRequest { username: string; password: string; invite_token?: string | null }
+// schemas/admin.py 另有 AdminUserUpdateRequest / InvitationCreateRequest / AdminSettingsUpdateRequest
+// 注意：/auth/me 实际返回的是同构 dict（含 role），未经由 UserResponse 序列化
 ```
 
 #### 4.2.1 POST /api/auth/register
 
-- **鉴权**：公开。
+- **鉴权**：公开。行为受注册开关与邀请门控（FR-AUTH-013/014），判定顺序：
+  1. 携带 `invite_token` → 邀请路径（不受开关限制）；
+  2. 未携带 → 查 `system_settings.registration_open`（键缺失视为开放），关闭则 403；
+  3. 用户名唯一性预检（400，先于邀请兑换——重名失败不消耗邀请）；
+  4. 角色判定：邀请注册一律 `user`；非邀请且 users 表为空 → `admin`（首用户引导，FR-AUTH-012）；
+  5. 邀请原子兑换 + 用户插入同一事务，兑换失败整体回滚。
 - **路径/查询参数**：无。**请求体**：`RegisterRequest`。
 
 ```json
-{ "username": "yourname", "password": "<占位符>" }
+{ "username": "yourname", "password": "<占位符>", "invite_token": "<可选,邀请链接中的明文 token>" }
 ```
 
 - **成功响应** `201`（注册成功**不自动登录**，不设置 Cookie，需另行调用 login）：
@@ -188,9 +203,12 @@ interface RegisterRequest { username: string; password: string }
 ```
 
 - **错误响应**：
-  - `400 {"detail": "用户名已存在"}` — username 重复；
+  - `403 {"detail": "注册已关闭,请使用邀请链接"}` — 开关关闭且未携带 invite_token；
+  - `400 {"detail": "用户名已存在"}` — username 重复（邀请不被消耗）；
+  - `400 {"detail": "邀请链接无效或已过期"}` — 邀请不存在/已过期/已使用/已撤销（统一表述，不泄露具体原因）；
   - `422` — 请求体缺 username/password 字段。
-- **追溯**：FR-AUTH-001（201/400 语义）、FR-AUTH-003（bcrypt 存储）、AC-01。
+- **防提权**：请求体中的 `role`/`is_active` 等字段被忽略（FR-AUTH-018）。
+- **追溯**：FR-AUTH-001（201/400 语义）、FR-AUTH-003（bcrypt 存储）、FR-AUTH-012/013/014/018、AC-01、AC-13。
 
 #### 4.2.2 POST /api/auth/login
 
@@ -204,8 +222,9 @@ interface RegisterRequest { username: string; password: string }
 - **成功响应** `200`：响应体仅 `{"username": "yourname"}`；凭证经两个 `Set-Cookie` 头下发（见 2.2/2.3 节）。
 - **错误响应**：
   - `400 {"detail": "用户名或密码错误"}` — 用户不存在或密码校验失败（**现状为 400 而非 401**，原因见 5.2 节）；
+  - `403 {"detail": "账号已被禁用"}` — 密码正确但 `is_active=false`（密码验证之后才拒绝，不向未持凭证者泄露停用状态，FR-AUTH-015）；
   - `422` — 请求体校验失败。
-- **追溯**：FR-AUTH-002、NFR-SEC-001、NFR-SEC-005、AC-01。
+- **追溯**：FR-AUTH-002、FR-AUTH-015、NFR-SEC-001、NFR-SEC-005、AC-01。
 
 #### 4.2.3 POST /api/auth/refresh
 
@@ -232,11 +251,11 @@ interface RegisterRequest { username: string; password: string }
 - **成功响应** `200`：
 
 ```json
-{ "id": 1, "username": "yourname", "is_active": true }
+{ "id": 1, "username": "yourname", "is_active": true, "role": "admin" }
 ```
 
 - **错误响应**（均 `401`）：`{"detail": "未认证"}`（无 Cookie）/ `{"detail": "无效凭证"}`（token 无效或过期）/ `{"detail": "用户无效"}`（用户被禁用）。
-- **追溯**：FR-AUTH-006、AC-02。前端 `restoreSession()` 以本端点做会话恢复。
+- **追溯**：FR-AUTH-006、FR-AUTH-016（role 为前端角色状态唯一权威来源）、AC-02。前端 `restoreSession()` 以本端点做会话恢复。
 
 ### 4.3 行情数据
 
@@ -676,6 +695,62 @@ K 线 + 全部指标一次返回（前端图表渲染主接口）。指标值含
 - **错误响应**：无业务错误（无 run 时返回 `{"market": "...", "runs": []}`）。
 - **追溯**：FR-REGIME-004、FR-REGIME-005。
 
+### 4.6 用户管理（admin，FR-AUTH-011~018）
+
+请求模型定义于 `backend/app/schemas/admin.py`。整组端点由 router 级 `dependencies=[Depends(require_admin)]` 守卫：未认证 401、已认证非 admin 403 `{"detail": "需要管理员权限"}`。角色/停用变更即时生效（`users.role` 存 DB，`get_current_user` 每请求现查）。
+
+#### 4.6.1 GET /api/admin/users
+
+- **成功响应** `200`（按 id 升序；不含密码哈希）：
+
+```json
+{ "users": [ { "id": 1, "username": "owner", "role": "admin", "is_active": true, "created_at": "2026-09-21T12:00:00" } ] }
+```
+
+#### 4.6.2 PATCH /api/admin/users/{user_id}
+
+- **请求体**：`AdminUserUpdateRequest { "role"?: "admin"|"user", "is_active"?: boolean }`，两字段均可选、可同时出现。
+- **成功响应** `200`：`{ "id", "username", "role", "is_active" }`（修补后的值）。
+- **错误响应**：
+  - `400 {"detail": "系统至少需要保留一名管理员"}` — 目标当前是启用中的 admin 且修补后不再是（按 role 与 is_active 的**组合结果**判定，覆盖自我降级/自我停用）；
+  - `404 {"detail": "用户不存在"}`；`422` — role 非 admin/user。
+- **追溯**：FR-AUTH-015、AC-13。
+
+#### 4.6.3 POST /api/admin/invitations
+
+- **请求体**：`InvitationCreateRequest { "note"?: string(≤200) }`。
+- **成功响应** `201`：`{ "id", "token", "expires_at", "note" }` —— **token 明文仅在此响应出现一次**（数据库只存 SHA-256 哈希，链接无法事后找回，只能撤销重建）；有效期由 `invitation_expire_days`（默认 7 天）计算。
+- **追溯**：FR-AUTH-014。
+
+#### 4.6.4 GET /api/admin/invitations
+
+- **成功响应** `200`（按 id 倒序；**不含 token/token_hash**）：
+
+```json
+{ "invitations": [ { "id": 1, "note": "邀请同事", "status": "pending", "created_at": "...", "expires_at": "..." } ] }
+```
+
+- `status` 为推导值，优先级：`used` > `revoked` > `expired` > `pending`。
+- **追溯**：FR-AUTH-014。
+
+#### 4.6.5 POST /api/admin/invitations/{invitation_id}/revoke
+
+- **成功响应** `200`：`{ "id", "status" }`。**幂等**：对已使用/已撤销的邀请原样返回 200（历史保持真实）。
+- **错误响应**：`404 {"detail": "邀请不存在"}`。
+- **追溯**：FR-AUTH-014（撤销后兑换统一 400）。
+
+#### 4.6.6 GET /api/admin/settings
+
+- **成功响应** `200`：`{ "registration_open": true }`。键缺失视为开放（FR-AUTH-013）。
+
+#### 4.6.7 PATCH /api/admin/settings
+
+- **请求体**：`AdminSettingsUpdateRequest { "registration_open": boolean }`；其他键被忽略。
+- **成功响应** `200`：`{ "registration_open": <新值> }`。
+- **追溯**：FR-AUTH-013。
+
+---
+
 ## 5. 关键设计决策
 
 ### 5.1 为何用 httpOnly Cookie 而非 Authorization 头
@@ -748,7 +823,8 @@ const api = axios.create({
 
 | 前端模块 | 调用 |
 | --- | --- |
-| `api/auth.ts` | `POST /auth/login`、`POST /auth/register`、`GET /auth/me`、`POST /auth/logout` |
+| `api/auth.ts` | `POST /auth/login`、`POST /auth/register`（支持 `invite_token`）、`GET /auth/me`、`POST /auth/logout` |
+| `api/admin.ts` | `GET /admin/users`、`PATCH /admin/users/{id}`、`POST /admin/invitations`、`GET /admin/invitations`、`POST /admin/invitations/{id}/revoke`、`GET /admin/settings`、`PATCH /admin/settings` |
 | `api/etf.ts` | `GET /data/etfs`、`GET /data/etf/{code}/daily?limit=` |
 | `api/marketRegime.ts` | `GET /market_regime/states/{market}?limit=`、`GET /data/index/{code}/daily?limit=` |
 | `api/indicators.ts` | `GET /indicators/{assetType}/{code}/all?limit=&adjust_mode=` |
@@ -767,5 +843,6 @@ const api = axios.create({
 
 | 日期 | 版本 | 变更说明 |
 | --- | --- | --- |
+| 2026-09-21 | v2.1 | 用户管理功能：端点 22 → 29（新增 §4.6 admin 七端点）；鉴权矩阵引入"需管理员"（require_admin，403 语义）；`/auth/register` 增加注册开关/邀请门控与首用户 admin 规则；`/auth/login` 增加禁用 403；`/auth/me` 增 `role`；§3.2 错误码表新增 403。见 docs/plans/2026-09-21-001。 |
 | 2026-08-31 | v2.0 | 全文重写：覆盖 22 个端点的路径/参数/请求响应 schema/错误码，新增认证时序图与鉴权矩阵总表（health 公开、auth 4 公开 + me 需登录、data/indicators/market_regime 全量需登录）；补充限速/熔断对接口行为的映射、train 同步/异步语义、前端 401 单飞契约与 OpenAPI 对照说明。编写期间发现的 indicators `/all` 未导入缺陷与 Cookie secure 硬编码已在同批改造中修复，文档记录其修复状态；token claims 同构问题留作开放加固项。 |
 | — | v1.0 | 初版仅含路由清单表与认证流程文字描述（无参数、无 schema、无错误码、无 FR 追溯）。 |

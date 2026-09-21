@@ -139,6 +139,7 @@ cp .env.example .env
 | 数据库 | `DATABASE_URL` | 本地开发指向同一套库（联调时即 RDS） |
 | 监听 | `HOST` / `PORT` | `0.0.0.0` / `8000` |
 | 认证 | `JWT_ALGORITHM` / `ACCESS_TOKEN_EXPIRE_MINUTES` / `REFRESH_TOKEN_EXPIRE_DAYS` | `HS256` / 15 分钟 / 7 天 |
+| 注册与邀请 | `INVITATION_EXPIRE_DAYS` | 7（邀请链接有效期天数；注册开关存数据库 `system_settings` 表，管理页切换，不走环境变量） |
 | 安全 | `COOKIE_SECURE` / `CORS_ORIGINS` | http 开发为 `false` / `http://localhost:5173` |
 | 数据源 | `GS_API_KEY` / `GS_API_BASE` | 国信限免接口 |
 | 导入限流 | `IMPORT_RATE_SECONDS` / `IMPORT_CONCURRENCY` / `IMPORT_CIRCUIT_THRESHOLD` / `IMPORT_CIRCUIT_COOLDOWN` | 2 秒 / 2 并发 / 连败 5 次熔断 / 冷却 300 秒（防 akshare/国信封 IP，FR-DATA-008） |
@@ -194,15 +195,31 @@ docker compose ps
 
 `docker compose ps` 预期：`quantpilot-backend` 与 `quantpilot-frontend` 两行，STATUS 均为 `Up ... (healthy)`。若 backend 反复 `Restarting`，十有八九是 RDS 连不上（白名单/连接串），见 9 节 Q2。
 
-### 5.2 数据库 schema 初始化
+### 5.2 数据库 schema 初始化与升级
 
-**结论先行：本仓库当前不需要（也没有）独立的手工迁移步骤——表由 backend 启动时自动创建。**
+**结论先行：新表由 backend 启动时自动创建（`create_all`）；但已有表的结构变更不会自动跟上——从 2026-09-21 之前的版本升级到用户管理版本时，必须先执行一次性迁移脚本再换镜像，顺序不能反。**
+
+**升级（存量部署，v1.1 用户管理）**：`users` 表新增 `role` 列。新代码的所有 `User` 查询都包含该列，缺列时登录/注册/管理接口会全部报错。执行顺序：
+
+```bash
+# 1) 停服（或保持旧版本运行——加列对旧代码无害）
+docker compose down
+# 2) 拉新代码
+git pull origin main
+# 3) 在本地开发机（backend/.env 指向同一 RDS，见 3.3）执行一次性迁移；幂等可重复执行
+cd backend && uv run python scripts/migrate_user_management.py
+#    脚本做两件事：create_all 建 invitations / system_settings 新表 + users 补 role 列并回填存量用户为 admin
+# 4) 重建并启动新镜像
+docker compose up -d --build
+```
+
+**首次部署（全新库）**：无需上述脚本，`docker compose up -d` 后 backend 首次启动 `init_db()` → `create_all` 建出全部 16 张表（`users.role` 有 DDL 默认 `'user'`）；**首个注册的用户自动成为 admin**（FR-AUTH-012），登录后即可在管理页关闭注册。
 
 事实核查（以代码为准）：
 
 1. 真实的建表入口是 `backend/app/database.py::init_db()`：`from app import models` 注册全部模型后执行 `Base.metadata.create_all`；它在 **FastAPI lifespan 启动时自动调用**（`backend/app/main.py`），即 `docker compose up -d` 后 backend 首次成功启动时就完成了建表（只创建缺失的表，已有的表不动）。
-2. **alembic 当前不可用**：`backend/alembic/` 目录只有一个空的 `__init__.py`，没有 `alembic.ini`、`env.py` 和 `versions/` 迁移脚本；`alembic` 也不在 `pyproject.toml` 依赖里（历史上仅出现在已删除的 `backend/requirements.txt` 中；镜像构建走 pyproject → tomllib 路线，`.dockerignore` 还显式排除了 `alembic/`）。因此在服务器上、镜像内、本地 venv 里执行 `alembic upgrade head` 都会失败，不要尝试。
-3. 如需在启动 backend 之前**手动预建 schema**（例如想提前确认 RDS 账号具备建表权限），在本地开发机上执行（backend/.env 指向同一 RDS，见 3.3）：
+2. **alembic 当前不可用**：`backend/alembic/` 目录只有一个空的 `__init__.py`，没有 `alembic.ini`、`env.py` 和 `versions/` 迁移脚本；`alembic` 也不在 `pyproject.toml` 依赖里（历史上仅出现在已删除的 `backend/requirements.txt` 中；镜像构建走 pyproject → tomllib 路线，`.dockerignore` 还显式排除了 `alembic/`）。因此在服务器上、镜像内、本地 venv 里执行 `alembic upgrade head` 都会失败，不要尝试。存量结构变更走"每个功能自带一次性脚本"（当前唯一一例：`scripts/migrate_user_management.py`）。
+3. 如需在启动 backend 之前**手动预建 schema**（例如想提前确认 RDS 账号具备建表权限），在本地开发机上执行迁移脚本或（全新库时）：
 
 ```bash
 cd backend
@@ -211,7 +228,7 @@ python -c "import asyncio; from app.database import init_db; asyncio.run(init_db
 
    该命令与 backend 启动时走的是同一入口（`init_db` → `create_all`），效果等价，幂等可重复执行。
 
-> schema 演进的代价见 11 节 L-1：`create_all` 不会对已存在的表做任何变更（不 ALTER），后续版本改列/加列需要人工核对 `docs/database-design.md` 并手工处理。
+> schema 演进的代价见 11 节 L-1：`create_all` 不会对已存在的表做任何变更（不 ALTER），后续版本改列/加列需要人工核对 `docs/database-design.md` 并按 §5.2 模式处理（一次性脚本 + 先脚本后镜像）。回滚提示：加列对旧代码向后兼容（旧代码忽略新列），升级后出问题回滚镜像即可，数据库无需回退。
 
 ### 5.3 部署验证（服务器本机）
 
@@ -368,4 +385,5 @@ ssh -L 8080:127.0.0.1:80 <用户名>@<服务器IP>
 
 | 日期 | 版本 | 变更说明 |
 | --- | --- | --- |
+| 2026-09-21 | v1.1 | 用户管理功能：§4.2 新增 `INVITATION_EXPIRE_DAYS`（注册开关存 DB 不走环境变量）；§5.2 重写为"初始化与升级"——存量部署必须先执行 `scripts/migrate_user_management.py` 再换镜像（users.role 缺列会导致全站不可用），全新库首个注册用户自动成为 admin。见 docs/plans/2026-09-21-001。 |
 | 2026-08-31 | v1.0 | 初版：基于 docker compose 部署配置（backend/frontend 双容器 + RDS + 可选 local-db profile）现状撰写；明确 schema 由启动时 `create_all` 自动建立、alembic 不可用的事实，记录部署层已知限制 L-1 ~ L-8。 |

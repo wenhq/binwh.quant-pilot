@@ -8,10 +8,10 @@ backend/          # FastAPI + SQLAlchemy async + MySQL
     main.py       # FastAPI 入口 + lifespan（调度器）
     config.py     # Pydantic Settings（读取 .env）
     database.py   # 异步引擎 + 会话
-    models/       # 14 张 SQLAlchemy ORM 表
-    routers/      # health, auth, data, indicators, market_regime
+    models/       # 16 张 SQLAlchemy ORM 表
+    routers/      # health, auth, admin, data, indicators, market_regime
     services/
-      auth/       # JWT httpOnly Cookie + BCrypt
+      auth/       # JWT httpOnly Cookie + BCrypt + 角色权限 + 邀请注册
       data/       # 多源数据引擎（akshare/baostock/guosen）
       indicators/ # MACD/RSI/Bollinger/Keltner/ATR + 前/后复权
       market_regime/ # PCA → HMM → LogisticRegression 管线
@@ -39,7 +39,7 @@ memory/           # Agent 本地记忆（不入 git）
 
 ## 数据库
 
-14 张表：users, stocks, stock_daily_klines, indices, index_daily_klines, etfs, etf_daily_klines, funds, fund_daily_klines, instruments, indicator_values, regime_runs, regime_states, import_errors
+16 张表：users, invitations, system_settings, stocks, stock_daily_klines, indices, index_daily_klines, etfs, etf_daily_klines, funds, fund_daily_klines, instruments, indicator_values, regime_runs, regime_states, import_errors
 
 详见 [`docs/database-design.md`](docs/database-design.md)。
 
@@ -62,7 +62,7 @@ memory/           # Agent 本地记忆（不入 git）
 
 ## 测试
 
-18 个 pytest 文件 131 用例，覆盖 auth（含路由保护矩阵）、数据源、importer、registry、universe、指标（含 /all 实时路径回归）、市场状态（features/reduce/clustering/classifier/evaluation/persist/pipeline）、models。异步模式用 `pytest-asyncio`；conftest 强制内存 SQLite，测试不触生产 RDS。
+19 个 pytest 文件 165 用例，覆盖 auth（含路由保护矩阵、用户管理/邀请/注册开关）、数据源、importer、registry、universe、指标（含 /all 实时路径回归）、市场状态（features/reduce/clustering/classifier/evaluation/persist/pipeline）、models。异步模式用 `pytest-asyncio`；conftest 强制内存 SQLite，测试不触生产 RDS。
 
 ## 本地记忆（不入 git）
 
