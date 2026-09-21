@@ -4,8 +4,10 @@ from app.models.import_log import ImportError
 from app.models.index import Index, IndexDailyKline
 from app.models.indicator import IndicatorValue
 from app.models.instrument import Instrument
+from app.models.invitation import Invitation
 from app.models.market_regime import RegimeRun, RegimeState
 from app.models.stock import Stock, StockDailyKline
+from app.models.system_setting import SystemSetting
 from app.models.user import User
 
 __all__ = [
@@ -23,4 +25,6 @@ __all__ = [
     "RegimeState",
     "ImportError",
     "User",
+    "Invitation",
+    "SystemSetting",
 ]

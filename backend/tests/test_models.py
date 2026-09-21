@@ -19,10 +19,13 @@ from app.models import (
     ImportError,
     Index,
     IndexDailyKline,
+    Invitation,
     RegimeRun,
     RegimeState,
     Stock,
     StockDailyKline,
+    SystemSetting,
+    User,
 )
 
 
@@ -171,3 +174,107 @@ async def test_import_error_table(session):
     row = (await session.execute(select(ImportError))).scalar_one()
     assert row.retried_at is None
     assert row.error_msg == "timeout"
+
+
+# ---- 用户管理(U1): role / invitations / system_settings ----
+
+
+async def test_user_role_defaults_to_user(session):
+    """Happy: 新建 User 不传 role → 默认 user;显式可设 admin."""
+    session.add(User(username="u1", hashed_password="x"))
+    session.add(User(username="u2", hashed_password="x", role="admin"))
+    await session.commit()
+
+    roles = {u.username: u.role for u in (await session.execute(select(User))).scalars()}
+    assert roles == {"u1": "user", "u2": "admin"}
+
+
+async def test_invitation_roundtrip(session):
+    """Happy: Invitation 创建后各字段往返正确."""
+    admin = User(username="admin", hashed_password="x", role="admin")
+    session.add(admin)
+    await session.commit()
+    await session.refresh(admin)
+
+    inv = Invitation(
+        token_hash="a" * 64,
+        note="邀请同事",
+        created_by=admin.id,
+        expires_at=_naive_utc(),
+    )
+    session.add(inv)
+    await session.commit()
+    await session.refresh(inv)
+
+    assert inv.token_hash == "a" * 64
+    assert inv.note == "邀请同事"
+    assert inv.created_by == admin.id
+    assert inv.used_by is None and inv.used_at is None and inv.revoked_at is None
+    assert inv.created_at is not None and inv.expires_at is not None
+
+
+async def test_invitation_token_hash_unique(session):
+    """Edge: 相同 token_hash 二次插入触发唯一约束."""
+    admin = User(username="admin", hashed_password="x")
+    session.add(admin)
+    await session.commit()
+    await session.refresh(admin)
+
+    session.add(Invitation(token_hash="b" * 64, created_by=admin.id, expires_at=_naive_utc()))
+    await session.commit()
+    session.add(Invitation(token_hash="b" * 64, created_by=admin.id, expires_at=_naive_utc()))
+    with pytest.raises(IntegrityError):
+        await session.commit()
+
+
+async def test_system_setting_roundtrip(session):
+    """Happy: SystemSetting 键值写入、读取、更新."""
+    session.add(SystemSetting(setting_key="registration_open", setting_value="true"))
+    await session.commit()
+
+    row = await session.get(SystemSetting, "registration_open")
+    assert row.setting_value == "true"
+    assert row.updated_at is not None
+
+    row.setting_value = "false"
+    await session.commit()
+    again = await session.get(SystemSetting, "registration_open")
+    assert again.setting_value == "false"
+
+
+async def test_migrate_script_idempotent():
+    """Edge: 迁移脚本连续执行两次——首次 ALTER+回填,二次跳过(幂等)."""
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from scripts.migrate_user_management import ensure_users_role_column
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        # 模拟存量库:users 表无 role 列,已有两名用户
+        await conn.execute(text(
+            "CREATE TABLE users ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " username VARCHAR(64) NOT NULL UNIQUE,"
+            " hashed_password VARCHAR(128) NOT NULL,"
+            " is_active BOOLEAN NOT NULL,"
+            " created_at DATETIME DEFAULT CURRENT_TIMESTAMP)"
+        ))
+        await conn.execute(text(
+            "INSERT INTO users (username, hashed_password, is_active) VALUES ('owner','x',1)"
+        ))
+
+        assert await ensure_users_role_column(conn) is True
+        # 幂等:第二次执行不再 ALTER
+        assert (await ensure_users_role_column(conn)) is False
+
+        rows = (await conn.execute(text("SELECT username, role FROM users"))).all()
+        assert rows == [("owner", "admin")]
+        cols = (await conn.execute(text("PRAGMA table_info(users)"))).all()
+        assert "role" in [c[1] for c in cols]
+    await engine.dispose()
+
+
+def _naive_utc():
+    from app.models.invitation import utcnow
+    return utcnow()
