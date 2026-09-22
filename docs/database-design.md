@@ -512,7 +512,7 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 ### 4.6 时区存储约定
 
 - 存量表的 `DATETIME` 列（`users.created_at`、`regime_runs.trained_at`、`import_errors.created_at/retried_at`）均为**无时区 naive 值**，由 `server_default=func.now()` 产生，即**数据库服务器时区**（RDS 实例时区，读取方须按同一时区解释）；
-- **例外——用户管理三表**（`users.role` 之外的新列：`invitations.*`、`system_settings.updated_at`）：时间列由 **Python 写入 naive UTC**（`datetime.now(UTC)` 去时区），过期比较也用 Python 侧 `now()` 作绑定参数而非 SQL `NOW()`。原因：容器时区（Asia/Shanghai）、Python（UTC）与 RDS 时区三者并存，`expires_at` 若与 SQL `NOW()` 比较会产生数小时漂移；邀请有效期判定必须时钟一致（plan 2026-09-21-001 KTD11，现见 docs/plans/user-lifecycle-plan.md KTD11；原文归档于 docs/plans/archive/2026-09-21-001）。展示层拿到 ISO 字符串按"原样 UTC 值"解释；
+- **例外——用户管理三表**（`users.role` 之外的新列：`invitations.*`、`system_settings.updated_at`）：时间列由 **Python 写入 naive UTC**（`datetime.now(UTC)` 去时区），过期比较也用 Python 侧 `now()` 作绑定参数而非 SQL `NOW()`。原因：容器时区（Asia/Shanghai）、Python（UTC）与 RDS 时区三者并存，`expires_at` 若与 SQL `NOW()` 比较会产生数小时漂移；邀请有效期判定必须时钟一致（plan 2026-09-21-001 KTD11，现见 docs/plans/user-lifecycle-plan.md KTD11；原文已删，见 git 历史）。展示层拿到 ISO 字符串按"原样 UTC 值"解释；
 - 所有 `trade_date` 为 `DATE`，语义是**上海时区的交易日**（A 股日历，调度器按上海时间 15:05 触发同步，FR-DATA-010；周末跳过，节假日由"数据源无数据自然跳过"兜底，不建交易日历表）；
 - 数据导入侧（pandas `Timestamp`）统一在写入前转为 `date`，杜绝 datetime 带时区混入 DATE 列。
 

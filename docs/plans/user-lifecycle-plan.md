@@ -6,8 +6,8 @@ date: 2026-09-21
 updated: 2026-09-22
 plan_id: user-lifecycle
 supersedes:
-  - docs/plans/archive/2026-09-21-001-feat-user-management-plan.md
-  - docs/plans/archive/2026-09-22-001-feat-user-profile-wechat-login-plan.md
+  - docs/plans/archive/2026-09-21-001-feat-user-management-plan.md（已随 archive 目录删除，见 git 历史）
+  - docs/plans/archive/2026-09-22-001-feat-user-profile-wechat-login-plan.md（已随 archive 目录删除，见 git 历史）
 project: binwh.QuantPilot
 module: auth
 depth: standard
@@ -212,7 +212,7 @@ stateDiagram-v2
 - 前端：登录页微信入口、`/#/wechat-result` 结果页、ProfileView 微信绑定区块、docker-compose 与 `.env.example` 的 `WECHAT_OPEN_APPID/SECRET/CALLBACK_BASE_URL` 三项凭据全部移除
 - 测试：193 → 180 用例（wechat 相关用例随功能一并删除）
 
-撤下原因与决策（KTD16/KTD17）：资质前置（企业主体 + 300 元认证 + 备案回调域名 + HTTPS）在当前 http 单机部署下不可达，属外部依赖阻塞而非技术缺陷；已实现代码不留半成品。若资质就绪，需求 R30–R36 与全部技术决策仍有效，可直接按被取代的第二轮计划原文（`docs/plans/archive/2026-09-22-001-...md`）重启实施。
+撤下原因与决策（KTD16/KTD17）：资质前置（企业主体 + 300 元认证 + 备案回调域名 + HTTPS）在当前 http 单机部署下不可达，属外部依赖阻塞而非技术缺陷；已实现代码不留半成品。若资质就绪，需求 R30–R36 与全部技术决策仍有效，可直接按被取代的第二轮计划原文重启实施（原文已随 archive 目录删除，经 git 历史检索：删除前位置 `docs/plans/archive/2026-09-22-001-feat-user-profile-wechat-login-plan.md`）。
 
 **撤下时保留的需求快照**（原文 R8–R14，仅作重新实施时的基线）：
 
@@ -258,11 +258,11 @@ stateDiagram-v2
 ## Implementation Units
 
 > 两轮迭代的原始实现单元（Goal / Dependencies / Files / Approach / Test scenarios / Verification）
-> 完整保留在被取代的两篇计划原文中：
-> 第一轮见 `docs/plans/archive/2026-09-21-001-feat-user-management-plan.md`（U1 模型与迁移脚本 → U2 注册门控 → U3 权限基础 → U4 邀请/设置端点 → U5 前端接入层 → U6 管理页 → U7 文档与回归）；
-> 第二轮见 `docs/plans/archive/2026-09-22-001-feat-user-profile-wechat-login-plan.md`（U1 资料列与身份表 → U2 自助改密与资料 → U3–U8 删除/重置/前端/回归；其中微信相关单元不实施）。
-> 落地后实际编排：U1 → U2/U3 并行 → U4 → U5 → U6 → U7；第二轮为独立小迭代（删除 reset-profile 五个端点 + ProfileView）。
-> 执行顺序图与依赖关系见原文 U7 之后的 "Dependencies and Sequencing"。
+> 曾完整保留在被取代的两篇计划原文中；archive 目录已删除，需追溯时经 git 历史检索
+>（删除前最后位置：`docs/plans/archive/2026-09-21-001-feat-user-management-plan.md` 与
+> `docs/plans/archive/2026-09-22-001-feat-user-profile-wechat-login-plan.md`）。
+> 落地后实际编排：U1 → U2/U3 并行 → U4 → U5 → U6 → U7；第二轮为独立小迭代。
+> 执行顺序与依赖关系见下方 "Dependencies and Sequencing"。
 
 ---
 
@@ -302,4 +302,4 @@ U1 (模型+迁移脚本)
 - pytest-asyncio 1.x changelog — `asyncio_default_fixture_loop_scope` 配置
 - python-jose GHSA-28pv-f4g7-364j / NVD CVE-2024-33663、CVE-2024-33664 — 依赖下限依据
 - 微信开放平台"网站应用扫码登录"官方资质要求（2026-09 核实）— 需企业/个体工商户主体 + 300 元认证，个人不可申请；构成撤下决策依据
-- 仓库内先例：`docs/detailed-design.md`（TD-01/TD-02）、`docs/deployment.md` §5.2（create_all 局限）、`docs/plans/archive/2026-07-03-002-feat-auth-and-vue3-frontend-plan.md`（认证体系与计划格式先例）
+- 仓库内先例：`docs/detailed-design.md`（TD-01/TD-02）、`docs/deployment.md` §5.2（create_all 局限）

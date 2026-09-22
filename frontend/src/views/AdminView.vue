@@ -200,6 +200,60 @@ const statusMeta: Record<string, { color: string; text: string }> = {
   revoked: { color: 'error', text: '已撤销' },
 }
 
+// ---- 邀请链接本机缓存 ----
+// 服务端只存 SHA-256 哈希、明文 token 仅创建响应出现一次(user-lifecycle-plan.md KTD6),
+// 因此"事后再次复制"只能靠前端:创建时把 token 按 id 缓存到本浏览器 localStorage,
+// 列表页对仍待使用的邀请随时重拼完整链接。换浏览器/清站点数据后缓存丢失,
+// 此时只能撤销重建(后端契约不变,数据库无需任何改动)。
+const INVITE_STORE_KEY = 'quantpilot.invite_tokens'
+
+interface InviteTokenEntry {
+  token: string
+  expires_at: string
+}
+
+function loadInviteStore(): Record<string, InviteTokenEntry> {
+  try {
+    const raw = localStorage.getItem(INVITE_STORE_KEY)
+    return raw ? (JSON.parse(raw) as Record<string, InviteTokenEntry>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveInviteToken(id: number, entry: InviteTokenEntry) {
+  const store = loadInviteStore()
+  store[String(id)] = entry
+  localStorage.setItem(INVITE_STORE_KEY, JSON.stringify(store))
+}
+
+/** 邀请 id → 完整注册链接(仅含本浏览器有缓存的条目) */
+const inviteLinks = computed<Record<number, string>>(() => {
+  const store = loadInviteStore()
+  const map: Record<number, string> = {}
+  for (const inv of invitations.value) {
+    const entry = store[String(inv.id)]
+    if (entry) {
+      map[inv.id] = `${window.location.origin}/#/register?invite=${entry.token}`
+    }
+  }
+  return map
+})
+
+/** 清理已失效(已用/已撤销/已过期)或已从列表消失的缓存条目 */
+function pruneInviteStore() {
+  const store = loadInviteStore()
+  const live = new Map(invitations.value.map((i) => [i.id, i.status]))
+  let changed = false
+  for (const key of Object.keys(store)) {
+    if (live.get(Number(key)) !== 'pending') {
+      delete store[key]
+      changed = true
+    }
+  }
+  if (changed) localStorage.setItem(INVITE_STORE_KEY, JSON.stringify(store))
+}
+
 const inviteModalOpen = ref(false)
 const inviteNote = ref('')
 const inviteCreating = ref(false)
@@ -211,6 +265,7 @@ async function loadInvitations() {
   invitationsLoading.value = true
   try {
     invitations.value = await getInvitations()
+    pruneInviteStore() // 失效邀请的缓存一并清掉,避免 localStorage 无限增长
   } catch (e: any) {
     message.error(detailOf(e, '加载邀请列表失败'))
   } finally {
@@ -222,7 +277,8 @@ async function handleCreateInvitation() {
   inviteCreating.value = true
   try {
     const result = await createInvitation(inviteNote.value.trim() || null)
-    // 明文 token 仅此一次:前端负责拼完整链接展示,后端只存哈希
+    // 明文 token 仅此一次:前端拼完整链接展示,并缓存供事后再次复制
+    saveInviteToken(result.id, { token: result.token, expires_at: result.expires_at })
     lastLink.value = `${window.location.origin}/#/register?invite=${result.token}`
     lastExpiresAt.value = result.expires_at
     inviteModalOpen.value = false
@@ -246,6 +302,26 @@ async function copyLink() {
   }
   const ta = document.createElement('textarea')
   ta.value = lastLink.value
+  document.body.appendChild(ta)
+  ta.select()
+  document.execCommand('copy')
+  ta.remove()
+  message.success('已复制')
+}
+
+/** 列表页"复制链接":从本机缓存重拼完整链接(仅 pending 且有缓存时可用) */
+async function copyInviteLink(record: InvitationRow) {
+  const link = inviteLinks.value[record.id]
+  if (!link) return
+  try {
+    await navigator.clipboard.writeText(link)
+    message.success('已复制')
+    return
+  } catch {
+    // http 部署(非安全上下文)下剪贴板 API 不可用,回退 execCommand
+  }
+  const ta = document.createElement('textarea')
+  ta.value = link
   document.body.appendChild(ta)
   ta.select()
   document.execCommand('copy')
@@ -385,15 +461,25 @@ onMounted(() => {
               {{ formatTime(record.expires_at) }}
             </template>
             <template v-else-if="column.key === 'action'">
-              <a-button
-                v-if="record.status === 'pending'"
-                type="link"
-                danger
-                size="small"
-                @click="handleRevoke(record)"
-              >
-                撤销
-              </a-button>
+              <a-space>
+                <a-button
+                  v-if="record.status === 'pending' && inviteLinks[record.id]"
+                  type="link"
+                  size="small"
+                  @click="copyInviteLink(record)"
+                >
+                  复制链接
+                </a-button>
+                <a-button
+                  v-if="record.status === 'pending'"
+                  type="link"
+                  danger
+                  size="small"
+                  @click="handleRevoke(record)"
+                >
+                  撤销
+                </a-button>
+              </a-space>
             </template>
           </template>
         </a-table>
@@ -412,9 +498,9 @@ onMounted(() => {
 
         <a-modal v-model:open="linkModalOpen" title="邀请链接已生成" :footer="null">
           <a-alert
-            type="warning"
+            type="info"
             show-icon
-            message="链接仅显示这一次,关闭后无法再次复制(系统只存哈希)"
+            message="链接已保存至本浏览器,之后可在列表页随时再次复制;换浏览器或清除站点数据后将无法找回(只能撤销重建)。"
             style="margin-bottom: 12px"
           />
           <p class="modal-hint">过期时间:{{ formatTime(lastExpiresAt) }}</p>

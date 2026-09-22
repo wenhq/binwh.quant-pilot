@@ -1,4 +1,4 @@
-"""管理员专用接口:用户管理 / 邀请管理 / 注册开关(docs/plans/2026-09-21-001, 2026-09-22-001).
+"""管理员专用接口:用户管理 / 邀请管理 / 注册开关(docs/plans/user-lifecycle-plan.md).
 
 router 级 require_admin 兜底全部端点;已认证非 admin 统一 403。
 """
@@ -76,7 +76,7 @@ async def update_user(user_id: int, body: AdminUserUpdateRequest):
 
 @router.delete("/users/{user_id}")
 async def delete_user(user_id: int):
-    """物理删除用户(plan 2026-09-22-001 KTD2):同事务清理其创建的邀请、置空其兑换引用.
+    """物理删除用户(user-lifecycle-plan.md KTD13):同事务清理其创建的邀请、置空其兑换引用.
 
     最后管理员保护复用加锁读模式;被删用户既有 JWT 因无状态至过期前仍可携带,查库即 401。
     """
@@ -109,7 +109,7 @@ async def delete_user(user_id: int):
 
 @router.post("/users/{user_id}/reset-password")
 async def reset_user_password(user_id: int):
-    """管理员重置密码(plan 2026-09-22-001 KTD1):生成临时密码,明文仅此响应出现一次."""
+    """管理员重置密码(user-lifecycle-plan.md KTD12):生成临时密码,明文仅此响应出现一次."""
     async with AsyncSessionLocal() as session:
         target = await session.get(User, user_id)
         if not target:

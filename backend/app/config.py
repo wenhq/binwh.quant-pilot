@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     import_circuit_threshold: int = 5
     import_circuit_cooldown: float = 300.0  # 源熔断后冷却秒数
 
-    # market_regime ML 超参 (见 docs/plans/2026-06-22-001 ML 闭环 plan)
+    # market_regime ML 超参 (设计见 docs/detailed-design.md §3.12/§6; 原始 plan 已删,见 git 历史)
     regime_n_components: int = 3            # HMM 状态数 (平静/动荡)
     regime_pca_variance: float = 0.95       # PCA 保留累计方差比例
     regime_vol_span: int = 21               # 实现波动率 ewm span (交易日)

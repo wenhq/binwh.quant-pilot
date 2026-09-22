@@ -1,6 +1,6 @@
 """邀请注册:管理员生成一次性邀请链接,凭链接注册不受注册开关限制.
 
-安全设计(见 docs/plans/2026-09-21-001 U1/KTD6):
+安全设计(见 docs/plans/user-lifecycle-plan.md KTD6):
 - 数据库只存 SHA-256 哈希,明文 token 仅在创建响应中出现一次
 - 时间列统一 naive UTC 由 Python 写入(KTD11),避免容器/RDS 时区漂移
 """

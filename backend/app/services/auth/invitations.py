@@ -1,6 +1,6 @@
 """邀请链接服务:生成 / 哈希 / 原子兑换 / 管理.
 
-设计要点(docs/plans/2026-09-21-001 KTD6/KTD7/KTD11):
+设计要点(docs/plans/user-lifecycle-plan.md KTD6/KTD7/KTD11):
 - token 用 secrets.token_urlsafe(32) 生成(256 bit 熵),数据库只存 SHA-256 哈希
 - 兑换用条件 UPDATE 并检查影响行数,防 MySQL REPEATABLE READ 下并发双花
 - 时间统一 naive UTC,与模型列的写入时钟一致

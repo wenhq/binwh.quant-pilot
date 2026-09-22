@@ -32,9 +32,20 @@ from app.services.auth.security import (
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
+@router.get("/registration-status")
+async def registration_status():
+    """公开只读端点:登录页据此显隐"立即注册"入口.
+
+    只暴露单个布尔值,无其他系统信息;判定语义与 register 完全一致(键缺失=开放).
+    """
+    async with AsyncSessionLocal() as session:
+        row = await session.get(SystemSetting, REGISTRATION_OPEN_KEY)
+        return {"registration_open": registration_open_value(row)}
+
+
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 async def register(request: Request, response: Response, body: RegisterRequest):
-    """注册:开关关闭时仅凭有效邀请可注册(判定顺序见 plan 2026-09-21-001 HTD).
+    """注册:开关关闭时仅凭有效邀请可注册(判定顺序见 user-lifecycle-plan.md HTD).
 
     事务边界:用户名预检、邀请兑换、用户插入同一事务,任何一步失败整体回滚
     (预检在兑换之前——重名失败不消耗邀请)。
@@ -144,7 +155,7 @@ async def me(current_user: User = Depends(get_current_user)):
 
 @router.post("/change-password")
 async def change_password(body: ChangePasswordRequest, current_user: User = Depends(get_current_user)):
-    """自助修改密码:验证原密码后更新;其余会话仍有效(无状态 JWT,见 plan 2026-09-22-001 R4)."""
+    """自助修改密码:验证原密码后更新;其余会话仍有效(无状态 JWT,见 user-lifecycle-plan.md R20)."""
     if not verify_password(body.old_password, current_user.hashed_password):
         raise HTTPException(status_code=400, detail="原密码错误")
     async with AsyncSessionLocal() as session:
