@@ -274,13 +274,11 @@ function handleRevoke(record: InvitationRow) {
 
 // ---- 注册设置 ----
 const registrationOpen = ref(true)
-const wechatEnabled = ref(false)
 
 async function loadSettings() {
   try {
     const s = await getSettings()
     registrationOpen.value = s.registration_open
-    wechatEnabled.value = s.wechat_login_enabled
   } catch (e: any) {
     message.error(detailOf(e, '加载设置失败'))
   }
@@ -293,17 +291,6 @@ async function onRegistrationOpenChange(checked: boolean) {
     message.success(s.registration_open ? '已开放注册' : '已关闭注册(仅邀请可注册)')
   } catch (e: any) {
     await loadSettings() // 失败回滚开关状态
-    message.error(detailOf(e, '设置失败'))
-  }
-}
-
-async function onWechatEnabledChange(checked: boolean) {
-  try {
-    const s = await updateSettings({ wechat_login_enabled: checked })
-    wechatEnabled.value = s.wechat_login_enabled
-    message.success(s.wechat_login_enabled ? '已开启微信登录' : '已关闭微信登录')
-  } catch (e: any) {
-    await loadSettings()
     message.error(detailOf(e, '设置失败'))
   }
 }
@@ -447,18 +434,6 @@ onMounted(() => {
             checked-children="开"
             un-checked-children="关"
             @change="(checked: boolean) => onRegistrationOpenChange(checked)"
-          />
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-title">微信扫码登录</div>
-            <div class="setting-desc">需在服务端配置微信开放平台凭据;未配置时登录页不展示入口。</div>
-          </div>
-          <a-switch
-            :checked="wechatEnabled"
-            checked-children="开"
-            un-checked-children="关"
-            @change="(checked: boolean) => onWechatEnabledChange(checked)"
           />
         </div>
       </a-tab-pane>

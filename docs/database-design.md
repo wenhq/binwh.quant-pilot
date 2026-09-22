@@ -79,23 +79,22 @@ erDiagram
     funds                ||--o{ fund_daily_klines   : "fund_id (ON DELETE CASCADE)"
     regime_runs          ||--o{ regime_states       : "run_id (ON DELETE CASCADE)"
     users                ||--o{ invitations         : "created_by / used_by"
-    users                ||--o{ user_identities     : "user_id (无级联)"
 ```
 
-物理外键仅以上七组。其余为**逻辑关联**（无外键约束）：
+物理外键仅以上六组。其余为**逻辑关联**（无外键约束）：
 
 - `instruments` — 独立全局代码目录，用 `code` 主键与四张元信息表按 code 对应，不持有任何 OHLCV 外键；
 - `indicator_values` — 用 `(asset_type, code)` 字符串组合对应元信息表，不设外键（原因见 4.2/设计意图）；
 - `import_errors` — 仅记录 `asset_type + code` 字符串，不指向任何表；
 - `system_settings` — 键值表，不引用任何表；
-- `users` — 业务表不引用用户（无租户隔离需求）；仅用户管理侧 `invitations.created_by/used_by` 与 `user_identities.user_id` 外键指向 `users.id`（**无级联删除**：删除用户前须清理其邀请与身份行，见 3.15/3.17）。
+- `users` — 业务表不引用用户（无租户隔离需求）；仅用户管理侧 `invitations.created_by/used_by` 外键指向 `users.id`（**无级联删除**：删除用户前须清理其邀请，见 3.15）。
 
 ### 2.2 表分组
 
 | 分组 | 表 | 职责 |
 |------|----|------|
 | 认证 | `users` | 注册用户、bcrypt 口令哈希、角色（admin/user）与资料（email/nickname） |
-| 用户管理 | `invitations` `user_identities` `system_settings` | 邀请注册链接（仅哈希）、第三方登录身份、运行时设置（注册/微信开关） |
+| 用户管理 | `invitations` `system_settings` | 邀请注册链接（仅哈希）与运行时设置（注册开关） |
 | 行情·元信息 | `stocks` `indices` `etfs` `funds` | 四类标的的元信息与代码唯一性锚点 |
 | 行情·日线 | `stock_daily_klines` `index_daily_klines` `etf_daily_klines` `fund_daily_klines` | 各类标的的日级时间序列（OHLCV / 净值） |
 | 行情·注册表 | `instruments` | 跨资产类别的统一代码目录（code → 类型/市场/数据源/分类/跟踪关系） |
@@ -109,7 +108,7 @@ erDiagram
 
 ## 3. 表结构明细
 
-共 17 张表。列定义表格格式：**列名 | 类型 | 可空 | 默认 | 说明**。其中"默认"区分数据库默认（`DEFAULT xxx`，即 DDL 中真实存在）与 Python 侧默认（SQLAlchemy `default=`，仅 ORM insert 时生效，DDL 中无默认值）。
+共 16 张表。列定义表格格式：**列名 | 类型 | 可空 | 默认 | 说明**。其中"默认"区分数据库默认（`DEFAULT xxx`，即 DDL 中真实存在）与 Python 侧默认（SQLAlchemy `default=`，仅 ORM insert 时生效，DDL 中无默认值）。
 
 ### 3.1 users
 
@@ -119,8 +118,8 @@ erDiagram
 | 列名 | 类型 | 可空 | 默认 | 说明 |
 |------|------|------|------|------|
 | id | INT AUTO_INCREMENT | 否 | — | 主键 |
-| username | VARCHAR(64) | 否 | — | 登录名，`UNIQUE`，有二级索引；微信建号为 `wx_<openid 前 12 位>` |
-| hashed_password | VARCHAR(128) | 否 | — | bcrypt 加盐哈希（`$2b$` 前缀），绝不存明文；微信建号写入随机不可登录哈希 |
+| username | VARCHAR(64) | 否 | — | 登录名，`UNIQUE`，有二级索引 |
+| hashed_password | VARCHAR(128) | 否 | — | bcrypt 加盐哈希（`$2b$` 前缀），绝不存明文 |
 | role | VARCHAR(16) | 否 | Python 侧 `user`；DDL 侧 `'user'`（`server_default`），存量库经迁移脚本回填 `'admin'` | 角色：`admin` / `user` |
 | email | VARCHAR(320) | 是 | NULL | 用户自助维护；`UNIQUE` + 索引（可空唯一允许多个 NULL）；格式由 pydantic EmailStr 校验 |
 | nickname | VARCHAR(64) | 是 | NULL | 用户自助维护的昵称 |
@@ -423,37 +422,18 @@ erDiagram
 
 ### 3.16 system_settings
 
-**用途**：运行时可切换的系统设置键值表（注册开关、微信登录开关）。键缺失时由调用方按默认值处理。
-**追溯**：FR-AUTH-013（注册开关存 DB 而非环境变量：管理端运行时切换，无需重启）、FR-AUTH-023（微信登录开关）。
+**用途**：运行时可切换的系统设置键值表（当前仅注册开关）。键缺失时由调用方按默认值处理。
+**追溯**：FR-AUTH-013（注册开关存 DB 而非环境变量：管理端运行时切换，无需重启）。
 
 | 列名 | 类型 | 可空 | 默认 | 说明 |
 |------|------|------|------|------|
-| setting_key | VARCHAR(64) | 否 | — | 主键；当前键：`registration_open`（缺失=开放）、`wechat_login_enabled`（缺失=关闭，新功能默认收） |
+| setting_key | VARCHAR(64) | 否 | — | 主键；当前唯一键：`registration_open`（缺失=开放） |
 | setting_value | VARCHAR(16) | 否 | — | 值（`"true"` / `"false"`） |
 | updated_at | DATETIME | 否 | Python 侧 `utcnow()` | 更新时间（`default` + `onupdate`） |
 
 - **主键**：`setting_key`
 - **外键表文件**：`backend/app/models/system_setting.py`
 
-### 3.17 user_identities
-
-**用途**：第三方登录身份绑定（当前仅微信）。`(provider, openid)` 唯一判定一个外部身份；独立于 users 表以便未来接入其他提供商（结构已预留，实现不在本期）。
-**追溯**：FR-AUTH-023（微信扫码登录、账号绑定）。
-
-| 列名 | 类型 | 可空 | 默认 | 说明 |
-|------|------|------|------|------|
-| id | INT AUTO_INCREMENT | 否 | — | 主键 |
-| user_id | INT | 否 | — | 外键 → `users.id`（**无级联删除**，删除用户须先删其身份行），有索引 |
-| provider | VARCHAR(16) | 否 | Python 侧 `wechat` | 身份提供方 |
-| openid | VARCHAR(64) | 否 | — | 提供方内用户标识（微信：单应用内稳定） |
-| unionid | VARCHAR(64) | 是 | NULL | 开放平台统一标识（应用绑定认证开放平台后才有），有索引 |
-| nickname | VARCHAR(64) | 是 | NULL | 微信昵称快照（绑定时的值） |
-| bound_at | DATETIME | 否 | Python 侧 `utcnow()` | 绑定时间（naive UTC，见 4.6） |
-
-- **主键**：`id`
-- **唯一约束**：`uq_identity_provider_openid (provider, openid)`
-- **二级索引**：`user_id`、`unionid`
-- **外键表文件**：`backend/app/models/user_identity.py`
 
 ---
 

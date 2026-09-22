@@ -51,7 +51,6 @@ export async function getSettings(): Promise<AdminSettings> {
 
 export async function updateSettings(payload: {
   registration_open?: boolean
-  wechat_login_enabled?: boolean
 }): Promise<AdminSettings> {
   const { data } = await api.patch('/admin/settings', payload)
   return data

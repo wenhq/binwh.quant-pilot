@@ -9,7 +9,6 @@ from app.models.market_regime import RegimeRun, RegimeState
 from app.models.stock import Stock, StockDailyKline
 from app.models.system_setting import SystemSetting
 from app.models.user import User
-from app.models.user_identity import UserIdentity
 
 __all__ = [
     "Stock",
@@ -28,5 +27,4 @@ __all__ = [
     "User",
     "Invitation",
     "SystemSetting",
-    "UserIdentity",
 ]

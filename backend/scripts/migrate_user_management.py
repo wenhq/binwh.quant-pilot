@@ -1,10 +1,12 @@
 """一次性迁移:为用户管理功能补齐数据库结构(幂等,可重复执行).
 
 步骤:
-  1. create_all 建 invitations / system_settings / user_identities 新表(老代码运行时执行也无害)
+  1. create_all 建 invitations / system_settings 新表(老代码运行时执行也无害)
   2. users 表缺列时逐列 ALTER 补齐:
      - role: 补列并回填存量用户为 admin
      - email / nickname: 可空新列,直接补列(无回填需求)
+     - email 唯一索引(ALTER 加列不带索引)
+  3. 移除微信登录遗留表 user_identities(功能已下线,2026-09-22)
 
 部署顺序(docs/deployment.md §5.2):先停服执行本脚本,再换新镜像重启。
 顺序颠倒会因缺列导致新代码所有 User 查询失败(登录/注册全挂)。
@@ -76,13 +78,16 @@ async def _columns(conn: Connection) -> set[str]:
 
 
 async def migrate_user_management() -> None:
-    logger.info("步骤 1/2: create_all 同步新表(invitations / system_settings / user_identities) ...")
+    logger.info("步骤 1/3: create_all 同步新表(invitations / system_settings) ...")
     await init_db()
-    logger.info("步骤 2/2: 检查并补齐 users 新列(role / email / nickname)与索引 ...")
+    logger.info("步骤 2/3: 检查并补齐 users 新列(role / email / nickname)与索引 ...")
     async with engine.begin() as conn:
         await ensure_users_role_column(conn)
         await ensure_users_profile_columns(conn)
         await ensure_users_email_index(conn)
+    logger.info("步骤 3/3: 移除微信登录遗留表 user_identities(功能已下线) ...")
+    async with engine.begin() as conn:
+        await conn.execute(text("DROP TABLE IF EXISTS user_identities"))
     logger.info("迁移完成")
 
 

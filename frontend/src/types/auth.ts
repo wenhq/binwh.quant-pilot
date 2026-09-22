@@ -27,12 +27,6 @@ export interface AdminUserPatchResult {
 
 export interface AdminSettings {
   registration_open: boolean
-  wechat_login_enabled: boolean
-}
-
-export interface WechatBindStatus {
-  bound: boolean
-  wechat_nickname: string | null
 }
 
 export type InvitationStatus = 'pending' | 'used' | 'expired' | 'revoked'

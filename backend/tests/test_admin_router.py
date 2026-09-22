@@ -14,7 +14,6 @@ from app.database import AsyncSessionLocal
 from app.models.invitation import Invitation, utcnow
 from app.models.system_setting import SystemSetting
 from app.models.user import User
-from app.models.user_identity import UserIdentity
 from app.services.auth.security import hash_password
 from tests.conftest import get_invitation as _get_invitation
 from tests.conftest import make_token as _make_token
@@ -28,7 +27,7 @@ PASSWORD = "guardpass"
 async def _clean_user_mgmt():
     yield
     async with AsyncSessionLocal() as session:
-        for model in (UserIdentity, Invitation, SystemSetting, User):
+        for model in (Invitation, SystemSetting, User):
             await session.execute(delete(model))
         await session.commit()
 
@@ -310,14 +309,14 @@ async def test_settings_default_open_and_patch_roundtrip(client):
 
     resp = await client.get("/api/admin/settings")
     assert resp.status_code == 200
-    assert resp.json() == {"registration_open": True, "wechat_login_enabled": False}
+    assert resp.json() == {"registration_open": True}
 
     patch = await client.patch("/api/admin/settings", json={"registration_open": False})
     assert patch.status_code == 200
-    assert patch.json() == {"registration_open": False, "wechat_login_enabled": False}
+    assert patch.json() == {"registration_open": False}
 
     resp2 = await client.get("/api/admin/settings")
-    assert resp2.json() == {"registration_open": False, "wechat_login_enabled": False}
+    assert resp2.json() == {"registration_open": False}
 
 
 async def test_patch_settings_unknown_key_ignored(client):
@@ -327,32 +326,21 @@ async def test_patch_settings_unknown_key_ignored(client):
         "/api/admin/settings", json={"registration_open": True, "invite_expire_days": 999}
     )
     assert resp.status_code == 200
-    assert resp.json() == {"registration_open": True, "wechat_login_enabled": False}
+    assert resp.json() == {"registration_open": True}
 
-
-async def test_patch_settings_wechat_toggle(client):
-    """Covers R9. 微信登录开关往返;键缺失默认关闭."""
-    await _make_admin(client)
-    resp = await client.get("/api/admin/settings")
-    assert resp.json()["wechat_login_enabled"] is False
-
-    patch = await client.patch("/api/admin/settings", json={"wechat_login_enabled": True})
-    assert patch.json() == {"registration_open": True, "wechat_login_enabled": True}
-    assert (await client.get("/api/admin/settings")).json()["wechat_login_enabled"] is True
 
 
 # ---- 删除用户与重置密码(U3) ----
 
 
 async def test_admin_delete_user_cleans_references(client):
-    """Covers R1. 删除用户:创建的邀请随删,兑换过的邀请 used_by 置 NULL,身份行删除."""
+    """Covers R1. 删除用户:创建的邀请随删,兑换过的邀请 used_by 置 NULL."""
     from app.models.invitation import Invitation
-    from app.models.user_identity import UserIdentity
 
     admin = await _make_admin(client)
     victim = await _seed_user("victim", "victimpass")
 
-    # victim 名下:创建的一条邀请 + 兑换的一条邀请 + 一条微信身份
+    # victim 名下:创建的一条邀请 + 兑换的一条邀请
     created = _make_token()
     await _seed_invitation(created, note="victim 创建", )
     async with AsyncSessionLocal() as session:
@@ -367,7 +355,6 @@ async def test_admin_delete_user_cleans_references(client):
         await session.execute(
             update(Invitation).where(Invitation.id == used_row.id).values(used_by=victim.id)
         )
-        session.add(UserIdentity(user_id=victim.id, provider="wechat", openid="oX-victim"))
         await session.commit()
 
     resp = await client.delete(f"/api/admin/users/{victim.id}")
@@ -382,8 +369,6 @@ async def test_admin_delete_user_cleans_references(client):
         # 兑换过的邀请保留历史但引用置空
         used_after = await session.get(Invitation, used_row.id)
         assert used_after is not None and used_after.used_by is None and used_after.used_at is not None
-        # 身份行删除
-        assert (await session.execute(select(UserIdentity))).scalars().all() == []
 
 
 async def test_admin_delete_last_admin_rejected(client):

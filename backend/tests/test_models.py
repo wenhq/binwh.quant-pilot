@@ -26,7 +26,6 @@ from app.models import (
     StockDailyKline,
     SystemSetting,
     User,
-    UserIdentity,
 )
 
 
@@ -275,6 +274,10 @@ async def test_migrate_script_idempotent():
         assert await ensure_users_profile_columns(conn) is True
         assert (await ensure_users_profile_columns(conn)) is False
 
+        from scripts.migrate_user_management import ensure_users_email_index
+        assert await ensure_users_email_index(conn) is True
+        assert (await ensure_users_email_index(conn)) is False
+
         rows = (await conn.execute(text("SELECT username, role FROM users"))).all()
         assert rows == [("owner", "admin")]
         cols = (await conn.execute(text("PRAGMA table_info(users)"))).all()
@@ -306,45 +309,6 @@ async def test_user_email_unique_but_multiple_nulls(session):
     with pytest.raises(IntegrityError):
         await session.commit()
 
-
-async def test_user_identity_roundtrip(session):
-    """Happy: UserIdentity 创建/字段往返."""
-    user = User(username="u1", hashed_password="x")
-    session.add(user)
-    await session.commit()
-    await session.refresh(user)
-
-    ident = UserIdentity(
-        user_id=user.id, provider="wechat", openid="oX-123",
-        unionid="union-1", nickname="微信昵称",
-    )
-    session.add(ident)
-    await session.commit()
-    await session.refresh(ident)
-
-    assert ident.provider == "wechat"
-    assert ident.openid == "oX-123"
-    assert ident.bound_at is not None
-
-
-async def test_user_identity_provider_openid_unique(session):
-    """Edge: 相同 (provider, openid) 触发唯一约束;同 openid 不同 provider 不冲突."""
-    user = User(username="u1", hashed_password="x")
-    session.add(user)
-    await session.commit()
-    uid = user.id  # rollback 会过期对象,先捕获 id
-
-    session.add(UserIdentity(user_id=uid, provider="wechat", openid="oX-1"))
-    await session.commit()
-    session.add(UserIdentity(user_id=uid, provider="wechat", openid="oX-1"))
-    with pytest.raises(IntegrityError):
-        await session.commit()
-
-    await session.rollback()
-    session.add(UserIdentity(user_id=uid, provider="qq", openid="oX-1"))
-    await session.commit()
-    rows = (await session.execute(select(UserIdentity))).scalars().all()
-    assert {r.provider for r in rows} == {"wechat", "qq"}
 
 
 def _naive_utc():

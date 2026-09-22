@@ -14,14 +14,13 @@ date: 2026-08-31
 - **统一前缀**：所有业务路由挂载在 `/api` 前缀下，由 `backend/app/main.py` 统一 `include_router(..., prefix="/api")`。
 - **数据格式**：请求体与响应体均为 `application/json`；认证凭证不走请求体/请求头，走 httpOnly Cookie（见第 2 节）。
 - **部署拓扑与同源**：生产环境由 frontend 容器内 nginx 将 `/api/` 同源反向代理至 `http://backend:8000/api/`（`frontend/nginx.conf`），前后端同源、无跨域（FR-DEPLOY-004）；开发环境由 Vite dev server 将 `/api` 代理至 `http://localhost:8000`（`frontend/vite.config.ts`）。
-- **端点总数**：38 个 —— health 1 + auth 8 + wechat 4 + admin 9 + data 8 + indicators 4 + market_regime 4。
+- **端点总数**：34 个 —— health 1 + auth 8 + admin 9 + data 8 + indicators 4 + market_regime 4。
 - **后端技术栈**：FastAPI + SQLAlchemy 2.x (async) + MySQL；市场状态识别管线（hmmlearn）为可选加载，仅影响训练端点可用性，不影响查询端点（FR-REGIME-007）。
 
 | 模块 | 路由文件 | 路由级前缀 | 端点数 |
 | --- | --- | --- | --- |
 | 健康检查 | `backend/app/routers/health.py` | 无 | 1 |
 | 用户认证 | `backend/app/routers/auth.py` | `/auth` | 5 |
-| 微信登录 | `backend/app/routers/wechat.py` | `/auth/wechat` | 4 |
 | 用户管理 | `backend/app/routers/admin.py` | `/admin` | 9 |
 | 行情数据 | `backend/app/routers/data.py` | `/data` | 8 |
 | 技术指标 | `backend/app/routers/indicators.py` | `/indicators` | 4 |
@@ -94,35 +93,31 @@ Cookie 写入逻辑：`backend/app/routers/auth.py::_set_cookie`；Cookie 常量
 | 7 | POST | `/api/auth/change-password` | 需登录 |
 | 8 | GET | `/api/auth/profile` | 需登录 |
 | 9 | PATCH | `/api/auth/profile` | 需登录 |
-| 10 | GET | `/api/auth/wechat/login-url` | 公开（受 `wechat_login_enabled` 开关与凭据控制，未就绪 403） |
-| 11 | GET | `/api/auth/wechat/callback` | 公开（凭 state Cookie + 一次性 code；微信顶层重定向落点） |
-| 12 | DELETE | `/api/auth/wechat/unbind` | 需登录 |
-| 13 | GET | `/api/auth/wechat/bind-status` | 需登录 |
-| 14 | GET | `/api/admin/users` | 需管理员 |
-| 15 | PATCH | `/api/admin/users/{user_id}` | 需管理员 |
-| 16 | DELETE | `/api/admin/users/{user_id}` | 需管理员 |
-| 17 | POST | `/api/admin/users/{user_id}/reset-password` | 需管理员 |
-| 18 | POST | `/api/admin/invitations` | 需管理员 |
-| 19 | GET | `/api/admin/invitations` | 需管理员 |
-| 20 | POST | `/api/admin/invitations/{invitation_id}/revoke` | 需管理员 |
-| 21 | GET | `/api/admin/settings` | 需管理员 |
-| 22 | PATCH | `/api/admin/settings` | 需管理员 |
-| 23 | POST | `/api/data/sync/{stock_code}` | 需登录 |
-| 24 | GET | `/api/data/stock/{stock_code}/daily` | 需登录 |
-| 25 | POST | `/api/data/import/batch` | 需登录 |
-| 26 | POST | `/api/data/import/retry` | 需登录 |
-| 27 | GET | `/api/data/import/progress` | 需登录 |
-| 28 | GET | `/api/data/index/{index_code}/daily` | 需登录 |
-| 29 | GET | `/api/data/etf/{etf_code}/daily` | 需登录 |
-| 30 | GET | `/api/data/etfs` | 需登录 |
-| 31 | GET | `/api/indicators/{asset_type}/{code}/macd` | 需登录 |
-| 32 | GET | `/api/indicators/{asset_type}/{code}/rsi` | 需登录 |
-| 33 | GET | `/api/indicators/{asset_type}/{code}/boll` | 需登录 |
-| 34 | GET | `/api/indicators/{asset_type}/{code}/all` | 需登录 |
-| 35 | POST | `/api/market_regime/train/{market}` | 需登录 |
-| 36 | POST | `/api/market_regime/train_all` | 需登录 |
-| 37 | GET | `/api/market_regime/states/{market}` | 需登录 |
-| 38 | GET | `/api/market_regime/runs/{market}` | 需登录 |
+| 10 | GET | `/api/admin/users` | 需管理员 |
+| 11 | PATCH | `/api/admin/users/{user_id}` | 需管理员 |
+| 12 | DELETE | `/api/admin/users/{user_id}` | 需管理员 |
+| 13 | POST | `/api/admin/users/{user_id}/reset-password` | 需管理员 |
+| 14 | POST | `/api/admin/invitations` | 需管理员 |
+| 15 | GET | `/api/admin/invitations` | 需管理员 |
+| 16 | POST | `/api/admin/invitations/{invitation_id}/revoke` | 需管理员 |
+| 17 | GET | `/api/admin/settings` | 需管理员 |
+| 18 | PATCH | `/api/admin/settings` | 需管理员 |
+| 19 | POST | `/api/data/sync/{stock_code}` | 需登录 |
+| 20 | GET | `/api/data/stock/{stock_code}/daily` | 需登录 |
+| 21 | POST | `/api/data/import/batch` | 需登录 |
+| 22 | POST | `/api/data/import/retry` | 需登录 |
+| 23 | GET | `/api/data/import/progress` | 需登录 |
+| 24 | GET | `/api/data/index/{index_code}/daily` | 需登录 |
+| 25 | GET | `/api/data/etf/{etf_code}/daily` | 需登录 |
+| 26 | GET | `/api/data/etfs` | 需登录 |
+| 27 | GET | `/api/indicators/{asset_type}/{code}/macd` | 需登录 |
+| 28 | GET | `/api/indicators/{asset_type}/{code}/rsi` | 需登录 |
+| 29 | GET | `/api/indicators/{asset_type}/{code}/boll` | 需登录 |
+| 30 | GET | `/api/indicators/{asset_type}/{code}/all` | 需登录 |
+| 31 | POST | `/api/market_regime/train/{market}` | 需登录 |
+| 32 | POST | `/api/market_regime/train_all` | 需登录 |
+| 33 | GET | `/api/market_regime/states/{market}` | 需登录 |
+| 34 | GET | `/api/market_regime/runs/{market}` | 需登录 |
 
 ## 3. 通用约定
 
@@ -136,10 +131,10 @@ Cookie 写入逻辑：`backend/app/routers/auth.py::_set_cookie`；Cookie 常量
 
 | 状态码 | 语义 | 本系统典型触发场景 |
 | --- | --- | --- |
-| 400 | 请求语义错误 / 业务规则拒绝 | 用户名重复注册；用户名或密码错误；邀请链接无效或已过期（统一表述，不区分过期/已用/已撤销）；唯一 admin 自我降级/停用/删除（`"系统至少需要保留一名管理员"`）；原密码错误；邮箱已被使用；微信已绑定其他账号（经回调 conflict 状态表达）；`asset_type` 取值非法；`train` 的 market 非 A/HK |
+| 400 | 请求语义错误 / 业务规则拒绝 | 用户名重复注册；用户名或密码错误；邀请链接无效或已过期（统一表述，不区分过期/已用/已撤销）；唯一 admin 自我降级/停用/删除（`"系统至少需要保留一名管理员"`）；原密码错误；邮箱已被使用；`asset_type` 取值非法；`train` 的 market 非 A/HK |
 | 401 | 未认证或凭证无效 | 缺少/过期/伪造 access_token（`"未认证"` / `"无效凭证"` / `"用户无效"`）；refresh_token 缺失或无效 |
 | 403 | 已认证但权限不足 / 账号被禁用 | 非 admin 访问 `/api/admin/*`（`"需要管理员权限"`）；注册开关关闭且无有效邀请（`"注册已关闭,请使用邀请链接"`）；禁用账号尝试登录（`"账号已被禁用"`） |
-| 404 | 资源不存在 | 标的代码不在库（`"Stock not found"` / `"Index not found"` / `"ETF not found"`）；无 K 线数据（`"No kline data"`）；该市场无训练记录（`"无 {market} 的 run"`）；admin 修改/删除/撤销的目标不存在（`"用户不存在"` / `"邀请不存在"`）；解绑未绑定的微信（`"当前账号未绑定微信"`） |
+| 404 | 资源不存在 | 标的代码不在库（`"Stock not found"` / `"Index not found"` / `"ETF not found"`）；无 K 线数据（`"No kline data"`）；该市场无训练记录（`"无 {market} 的 run"`）；admin 修改/删除/撤销的目标不存在（`"用户不存在"` / `"邀请不存在"`） |
 | 422 | 请求参数校验失败（FastAPI/pydantic） | query 参数类型不符（如 `limit=abc`）、请求体缺字段、`role` 非 admin/user 取值。响应体为 `{"detail": [{"loc": [...], "msg": "...", "type": "..."}]}` |
 | 500 | 服务端错误 | 数据源抓取异常、同步训练管线失败（detail 为 `PipelineResult.error`）、指标实时回退路径未捕获异常 |
 
@@ -279,18 +274,6 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 - **鉴权**：需登录。PATCH 请求体：`{"email"?: string|null, "nickname"?: string}`——仅处理出现的字段，`email: null` 表示清除。
 - **成功响应** `200`：`{"username", "email", "nickname"}`。
 - **错误响应**：`400 {"detail": "邮箱已被使用"}`（唯一索引，含并发归一）；`422` email 格式非法。
-
-#### 4.2.8 微信扫码登录 /api/auth/wechat/*（FR-AUTH-023）
-
-| 端点 | 鉴权 | 说明 |
-| --- | --- | --- |
-| `GET /login-url?intent=login\|bind` | 公开 | 开关+凭据未就绪 → 403；否则返回 qrconnect URL，`state` 写 httpOnly SameSite=Lax Cookie（TTL 10 分钟） |
-| `GET /callback?code&state` | 公开 | 微信顶层重定向落点：校验 state Cookie（用后即清）→ code 换身份 → 已绑定登录（签发双 Cookie）/ 未绑定按注册开关建号或拒绝 → `302` 至 `<callback_base>/#/wechat-result?status=ok\|created\|closed\|conflict\|error` |
-| `DELETE /unbind`（请求体 `{"password"}`） | 需登录 | 解绑前验证登录密码——微信建号账号的密码为随机不可知值，验证不过即阻止解绑，防止失去唯一登录方式后锁死；未绑定 404 `"当前账号未绑定微信"` |
-| `GET /bind-status` | 需登录 | `{"bound": bool, "wechat_nickname": str|null}` |
-
-- 安全约定：code（10 分钟一次性）只在服务端兑换，微信 access_token/secret 绝不回传前端或写日志；state 校验失败统一 302 `status=error`。
-- 追溯：FR-AUTH-023、AC-14。
 
 ### 4.3 行情数据
 
@@ -788,12 +771,12 @@ K 线 + 全部指标一次返回（前端图表渲染主接口）。指标值含
 
 #### 4.6.8 GET /api/admin/settings
 
-- **成功响应** `200`：`{"registration_open": true, "wechat_login_enabled": false}`。registration_open 键缺失视为开放；wechat_login_enabled 键缺失视为关闭（FR-AUTH-013/023）。
+- **成功响应** `200`：`{"registration_open": true}`。键缺失视为开放（FR-AUTH-013）。
 
 #### 4.6.9 PATCH /api/admin/settings
 
-- **请求体**：`AdminSettingsUpdateRequest { "registration_open"?: boolean, "wechat_login_enabled"?: boolean }`——两键均可选（仅更新出现的键）；其他键被忽略。
-- **成功响应** `200`：`{"registration_open": <当前值>, "wechat_login_enabled": <当前值>}`。
+- **请求体**：`AdminSettingsUpdateRequest { "registration_open": boolean }`；其他键被忽略。
+- **成功响应** `200`：`{ "registration_open": <新值> }`。
 - **追溯**：FR-AUTH-013。
 
 ---
@@ -870,9 +853,9 @@ const api = axios.create({
 
 | 前端模块 | 调用 |
 | --- | --- |
-| `api/auth.ts` | `POST /auth/login`、`POST /auth/register`（支持 `invite_token`）、`GET /auth/me`、`POST /auth/logout`、`POST /auth/change-password`、`GET/PATCH /auth/profile`、`GET /auth/wechat/login-url`、`GET /auth/wechat/bind-status`、`DELETE /auth/wechat/unbind`（须验证登录密码） |
+| `api/auth.ts` | `POST /auth/login`、`POST /auth/register`（支持 `invite_token`）、`GET /auth/me`、`POST /auth/logout`、`POST /auth/change-password`、`GET/PATCH /auth/profile` |
 | `api/admin.ts` | `GET /admin/users`、`PATCH /admin/users/{id}`、`DELETE /admin/users/{id}`、`POST /admin/users/{id}/reset-password`、`POST /admin/invitations`、`GET /admin/invitations`、`POST /admin/invitations/{id}/revoke`、`GET /admin/settings`、`PATCH /admin/settings` |
-| `api/auth.ts`（第二轮） | `POST /auth/change-password`、`GET/PATCH /auth/profile`、`GET /auth/wechat/login-url`、`GET /auth/wechat/bind-status`、`DELETE /auth/wechat/unbind`；微信回调 `GET /auth/wechat/callback` 由浏览器顶层跳转触达，前端只消费其 302 落点 `/#/wechat-result?status=` |
+| `api/auth.ts`（第二轮） | `POST /auth/change-password`、`GET/PATCH /auth/profile` |
 | `api/etf.ts` | `GET /data/etfs`、`GET /data/etf/{code}/daily?limit=` |
 | `api/marketRegime.ts` | `GET /market_regime/states/{market}?limit=`、`GET /data/index/{code}/daily?limit=` |
 | `api/indicators.ts` | `GET /indicators/{assetType}/{code}/all?limit=&adjust_mode=` |
@@ -891,6 +874,7 @@ const api = axios.create({
 
 | 日期 | 版本 | 变更说明 |
 | --- | --- | --- |
+| 2026-09-22 | v2.3 | 移除微信扫码登录（/api/auth/wechat/* 四端点与 FR-AUTH-023 一并撤下，settings 回到单键）；端点 38 → 34。见 docs/plans/2026-09-22-001 与 requirements 变更日志。 |
 | 2026-09-22 | v2.2 | 用户功能第二轮：端点 29 → 38（auth 增 change-password/profile/wechat 四端点，admin 增 delete/reset-password）；鉴权矩阵引入微信回调公开端点（state+code 防护）；§4.2 增 4.2.6~4.2.8 规格；§4.6 增 4.6.3/4.6.4 并顺延编号；§3.2 错误码补原密码错误/邮箱已被使用/未绑定微信。见 docs/plans/2026-09-22-001。 |
 | 2026-09-21 | v2.1 | 用户管理功能：端点 22 → 29（新增 §4.6 admin 七端点）；鉴权矩阵引入"需管理员"（require_admin，403 语义）；`/auth/register` 增加注册开关/邀请门控与首用户 admin 规则；`/auth/login` 增加禁用 403；`/auth/me` 增 `role`；§3.2 错误码表新增 403。见 docs/plans/2026-09-21-001。 |
 | 2026-08-31 | v2.0 | 全文重写：覆盖 22 个端点的路径/参数/请求响应 schema/错误码，新增认证时序图与鉴权矩阵总表（health 公开、auth 4 公开 + me 需登录、data/indicators/market_regime 全量需登录）；补充限速/熔断对接口行为的映射、train 同步/异步语义、前端 401 单飞契约与 OpenAPI 对照说明。编写期间发现的 indicators `/all` 未导入缺陷与 Cookie secure 硬编码已在同批改造中修复，文档记录其修复状态；token claims 同构问题留作开放加固项。 |
