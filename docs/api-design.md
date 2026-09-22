@@ -85,39 +85,40 @@ Cookie 写入逻辑：`backend/app/routers/auth.py::_set_cookie`；Cookie 常量
 | # | 方法 | 路径 | 鉴权 |
 | --- | --- | --- | --- |
 | 1 | GET | `/api/health` | 公开 |
-| 2 | POST | `/api/auth/register` | 公开（行为受注册开关与邀请门控，FR-AUTH-013/014） |
-| 3 | POST | `/api/auth/login` | 公开 |
-| 4 | POST | `/api/auth/refresh` | 公开（凭 refresh_token Cookie 换新 access_token） |
-| 5 | POST | `/api/auth/logout` | 公开（幂等清除 Cookie） |
-| 6 | GET | `/api/auth/me` | 需登录 |
-| 7 | POST | `/api/auth/change-password` | 需登录 |
-| 8 | GET | `/api/auth/profile` | 需登录 |
-| 9 | PATCH | `/api/auth/profile` | 需登录 |
-| 10 | GET | `/api/admin/users` | 需管理员 |
-| 11 | PATCH | `/api/admin/users/{user_id}` | 需管理员 |
-| 12 | DELETE | `/api/admin/users/{user_id}` | 需管理员 |
-| 13 | POST | `/api/admin/users/{user_id}/reset-password` | 需管理员 |
-| 14 | POST | `/api/admin/invitations` | 需管理员 |
-| 15 | GET | `/api/admin/invitations` | 需管理员 |
-| 16 | POST | `/api/admin/invitations/{invitation_id}/revoke` | 需管理员 |
-| 17 | GET | `/api/admin/settings` | 需管理员 |
-| 18 | PATCH | `/api/admin/settings` | 需管理员 |
-| 19 | POST | `/api/data/sync/{stock_code}` | 需登录 |
-| 20 | GET | `/api/data/stock/{stock_code}/daily` | 需登录 |
-| 21 | POST | `/api/data/import/batch` | 需登录 |
-| 22 | POST | `/api/data/import/retry` | 需登录 |
-| 23 | GET | `/api/data/import/progress` | 需登录 |
-| 24 | GET | `/api/data/index/{index_code}/daily` | 需登录 |
-| 25 | GET | `/api/data/etf/{etf_code}/daily` | 需登录 |
-| 26 | GET | `/api/data/etfs` | 需登录 |
-| 27 | GET | `/api/indicators/{asset_type}/{code}/macd` | 需登录 |
-| 28 | GET | `/api/indicators/{asset_type}/{code}/rsi` | 需登录 |
-| 29 | GET | `/api/indicators/{asset_type}/{code}/boll` | 需登录 |
-| 30 | GET | `/api/indicators/{asset_type}/{code}/all` | 需登录 |
-| 31 | POST | `/api/market_regime/train/{market}` | 需登录 |
-| 32 | POST | `/api/market_regime/train_all` | 需登录 |
-| 33 | GET | `/api/market_regime/states/{market}` | 需登录 |
-| 34 | GET | `/api/market_regime/runs/{market}` | 需登录 |
+| 2 | GET | `/api/auth/registration-status` | 公开（仅返回注册开关布尔值，登录页显隐注册入口） |
+| 3 | POST | `/api/auth/register` | 公开（行为受注册开关与邀请门控，FR-AUTH-013/014） |
+| 4 | POST | `/api/auth/login` | 公开 |
+| 5 | POST | `/api/auth/refresh` | 公开（凭 refresh_token Cookie 换新 access_token） |
+| 6 | POST | `/api/auth/logout` | 公开（幂等清除 Cookie） |
+| 7 | GET | `/api/auth/me` | 需登录 |
+| 8 | POST | `/api/auth/change-password` | 需登录 |
+| 9 | GET | `/api/auth/profile` | 需登录 |
+| 10 | PATCH | `/api/auth/profile` | 需登录 |
+| 11 | GET | `/api/admin/users` | 需管理员 |
+| 12 | PATCH | `/api/admin/users/{user_id}` | 需管理员 |
+| 13 | DELETE | `/api/admin/users/{user_id}` | 需管理员 |
+| 14 | POST | `/api/admin/users/{user_id}/reset-password` | 需管理员 |
+| 15 | POST | `/api/admin/invitations` | 需管理员 |
+| 16 | GET | `/api/admin/invitations` | 需管理员 |
+| 17 | POST | `/api/admin/invitations/{invitation_id}/revoke` | 需管理员 |
+| 18 | GET | `/api/admin/settings` | 需管理员 |
+| 19 | PATCH | `/api/admin/settings` | 需管理员 |
+| 20 | POST | `/api/data/sync/{stock_code}` | 需登录 |
+| 21 | GET | `/api/data/stock/{stock_code}/daily` | 需登录 |
+| 22 | POST | `/api/data/import/batch` | 需登录 |
+| 23 | POST | `/api/data/import/retry` | 需登录 |
+| 24 | GET | `/api/data/import/progress` | 需登录 |
+| 25 | GET | `/api/data/index/{index_code}/daily` | 需登录 |
+| 26 | GET | `/api/data/etf/{etf_code}/daily` | 需登录 |
+| 27 | GET | `/api/data/etfs` | 需登录 |
+| 28 | GET | `/api/indicators/{asset_type}/{code}/macd` | 需登录 |
+| 29 | GET | `/api/indicators/{asset_type}/{code}/rsi` | 需登录 |
+| 30 | GET | `/api/indicators/{asset_type}/{code}/boll` | 需登录 |
+| 31 | GET | `/api/indicators/{asset_type}/{code}/all` | 需登录 |
+| 32 | POST | `/api/market_regime/train/{market}` | 需登录 |
+| 33 | POST | `/api/market_regime/train_all` | 需登录 |
+| 34 | GET | `/api/market_regime/states/{market}` | 需登录 |
+| 35 | GET | `/api/market_regime/runs/{market}` | 需登录 |
 
 ## 3. 通用约定
 
@@ -186,6 +187,19 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 // schemas/admin.py 另有 AdminUserUpdateRequest / InvitationCreateRequest / AdminSettingsUpdateRequest
 // 注意：/auth/me 实际返回的是同构 dict（含 role），未经由 UserResponse 序列化
 ```
+
+#### 4.2.0 GET /api/auth/registration-status
+
+- **鉴权**：公开。公开只读端点，供登录页显隐"立即注册"入口、注册页提示"注册已关闭"。
+- **路径/查询参数/请求体**：无。
+- **成功响应** `200`：
+
+```json
+{ "registration_open": true }
+```
+
+- **语义**：与 `/auth/register` 的开关判定完全一致（`system_settings.registration_open` 键缺失视为开放，非 `"true"` 一律视为关闭）；仅暴露该布尔值，不泄露其他系统设置。
+- **追溯**：FR-AUTH-013 的前端可见性补充（登录/注册为公开页面，无法读取需管理员鉴权的 `/api/admin/settings`，故单列此端点）。
 
 #### 4.2.1 POST /api/auth/register
 

@@ -22,6 +22,12 @@ export async function logout() {
   await api.post('/auth/logout')
 }
 
+/** 公开端点:注册开关状态(登录页显隐注册入口、注册页兜底提示) */
+export async function getRegistrationStatus(): Promise<{ registration_open: boolean }> {
+  const { data } = await api.get('/auth/registration-status')
+  return data
+}
+
 export async function changePassword(oldPassword: string, newPassword: string) {
   const { data } = await api.post('/auth/change-password', {
     old_password: oldPassword,

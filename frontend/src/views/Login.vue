@@ -1,16 +1,26 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
-import { login } from '../api/auth'
+import { getRegistrationStatus, login } from '../api/auth'
 
 const router = useRouter()
 const loading = ref(false)
 const formData = ref({ username: '', password: '' })
+// 注册开关(公开端点);请求失败按开放处理,避免网络抖动误伤注册入口
+const registrationOpen = ref(true)
+
+onMounted(async () => {
+  try {
+    registrationOpen.value = (await getRegistrationStatus()).registration_open
+  } catch {
+    // 保持默认 true
+  }
+})
 
 async function handleLogin() {
   if (!formData.value.username || !formData.value.password) {
-    message.error('请填写用户名和密码')
+    message.error('请输入用户名和密码')
     return
   }
   loading.value = true
@@ -39,7 +49,7 @@ async function handleLogin() {
         <a-form-item>
           <a-button type="primary" html-type="submit" :loading="loading" block size="large">登录</a-button>
         </a-form-item>
-        <div class="register-link">
+        <div v-if="registrationOpen" class="register-link">
           还没有账号？<RouterLink to="/register">立即注册</RouterLink>
         </div>
       </a-form>

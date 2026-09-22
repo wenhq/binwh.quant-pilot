@@ -140,6 +140,30 @@ async def test_logout(client):
 # ---- 注册门控与邀请兑换(U2) ----
 
 
+async def test_registration_status_public_defaults_open(client):
+    """公开端点:键缺失(无记录) → 默认开放,且无需登录."""
+    resp = await client.get("/api/auth/registration-status")
+    assert resp.status_code == 200
+    assert resp.json() == {"registration_open": True}
+
+
+async def test_registration_status_reflects_closed(client):
+    """公开端点:开关关闭 → false,登录页据此隐藏注册入口."""
+    await _set_registration_open(False)
+    resp = await client.get("/api/auth/registration-status")
+    assert resp.status_code == 200
+    assert resp.json() == {"registration_open": False}
+
+
+async def test_registration_status_public_reopen(client):
+    """公开端点:重新开放 → true(往返覆盖 upsert 两条路径)."""
+    await _set_registration_open(False)
+    await _set_registration_open(True)
+    resp = await client.get("/api/auth/registration-status")
+    assert resp.status_code == 200
+    assert resp.json() == {"registration_open": True}
+
+
 async def test_register_closed_rejected_without_token(client):
     """Covers R7. 注册开关关闭、无邀请 → 403."""
     await _seed_user("existing")

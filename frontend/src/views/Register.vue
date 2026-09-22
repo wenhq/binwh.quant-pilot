@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { message } from 'ant-design-vue'
-import { register } from '../api/auth'
+import { getRegistrationStatus, register } from '../api/auth'
 
 const router = useRouter()
 const route = useRoute()
@@ -11,6 +11,17 @@ const formData = ref({ username: '', password: '', confirmPassword: '' })
 
 // 邀请链接进入(/#/register?invite=TOKEN):随注册提交,开关关闭时凭此仍可注册
 const inviteToken = typeof route.query.invite === 'string' ? route.query.invite : null
+// null=查询中;false=已关闭(且无邀请)→ 页面禁填并提示
+const registrationClosed = ref<boolean | null>(null)
+
+onMounted(async () => {
+  if (inviteToken) return // 邀请注册不受开关限制,无需探测
+  try {
+    registrationClosed.value = !(await getRegistrationStatus()).registration_open
+  } catch {
+    registrationClosed.value = false // 探测失败不拦截,由后端 403 兜底
+  }
+})
 
 async function handleRegister() {
   if (!formData.value.username || !formData.value.password) {
@@ -37,6 +48,14 @@ async function handleRegister() {
 <template>
   <div class="register-page">
     <a-card title="QuantPilot 注册" style="width: 400px; margin: 0 auto">
+      <a-alert
+        v-if="registrationClosed && !inviteToken"
+        type="warning"
+        show-icon
+        message="注册已关闭"
+        description="当前未开放注册，请通过邀请链接注册，或联系管理员。"
+        style="margin-bottom: 16px"
+      />
       <a-alert
         v-if="inviteToken"
         type="success"

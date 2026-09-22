@@ -461,7 +461,7 @@ export function setUser(user) / clearUser()
 
 | 模块 | 封装的端点 | 备注 |
 | --- | --- | --- |
-| `api/auth.ts` | login / register / getMe / logout | register 支持可选 `invite_token`（邀请链接 `?invite=` 参数，FR-AUTH-013/014） |
+| `api/auth.ts` | login / register / getMe / logout / getRegistrationStatus | register 支持可选 `invite_token`（邀请链接 `?invite=` 参数，FR-AUTH-013/014）；getRegistrationStatus 调公开端点 `/auth/registration-status`（2026-09-22 增补，登录页显隐注册入口） |
 | `api/admin.ts` | `GET /admin/users`、`PATCH /admin/users/{id}`、`DELETE /admin/users/{id}`、`POST /admin/users/{id}/reset-password`、`POST /admin/invitations`、`GET /admin/invitations`、`POST /admin/invitations/{id}/revoke`、`GET /admin/settings`、`PATCH /admin/settings` | 用户管理页专用（FR-AUTH-011~019） |
 | `api/etf.ts` | `GET /data/etfs`、`GET /data/etf/{code}/daily?limit=` | ETF 列表与展开 K 线 |
 | `api/marketRegime.ts` | `GET /market_regime/states/{market}?limit=2000`、`GET /data/index/{code}/daily?limit=` | 状态序列默认拉 2000 条以覆盖 K 线窗口 |
@@ -472,9 +472,9 @@ export function setUser(user) / clearUser()
 
 ### 4.7 views
 
-- **Login.vue / Register.vue**：受控表单 + 前置非空校验；Register 多一步两次密码一致性校验，并读取 `route.query.invite` 随注册提交（有值时展示"邀请注册"提示条，FR-AUTH-013）；成功分别跳 `/#/login`（注册）与 `/#/`（login 内不 setUser——由 PrivateRoute 的 restoreSession 兜底拉取）；失败展示后端 `response.data.detail`。
+- **Login.vue / Register.vue**：受控表单 + 前置非空校验；Register 多一步两次密码一致性校验，并读取 `route.query.invite` 随注册提交（有值时展示"邀请注册"提示条，FR-AUTH-013）；成功分别跳 `/#/login`（注册）与 `/#/`（login 内不 setUser——由 PrivateRoute 的 restoreSession 兜底拉取）；失败展示后端 `response.data.detail`。**注册开关前端可见性（2026-09-22 增补）**：两页均调公开端点 `GET /auth/registration-status`（FR-AUTH-013 的可见性补充）——Login 据此 `v-if` 显隐"立即注册"入口（请求失败按开放处理，不误伤）；Register 无邀请参数时若开关关闭，展示 warning 提示条"注册已关闭"（仍可填写提交，最终由后端 403 兜底；邀请路径不受限不探测）。
 - **ProfileView.vue**（FR-AUTH-021/022）：两标签页——基本资料（email/nickname 保存后 `refreshSelf()` 同步 Header 展示）与修改密码（原密码+两次新密码）。
-- **AdminView.vue**（FR-AUTH-017）：组件级二次守卫——`authState.user?.role !== 'admin'` 渲染 `a-result 403`（服务端 `require_admin` 才是权威，此处仅 UX）；三标签页：用户管理（a-table `#bodyCell` 内联角色 `a-select` 与启停 `a-switch`，乐观更新失败重拉回滚；**对自己一行的操作先 `Modal.confirm`，成功后调 `getMe()`+`setUser()` 刷新本地角色**，自我降级后菜单即时消失）；邀请管理（创建弹窗 → 一次性完整链接弹窗 `${origin}/#/register?invite=<token>` + 复制按钮，`navigator.clipboard` 不可用时回退 `execCommand`；状态 `a-tag` 按推导值着色；撤销带确认）；注册设置（开关直读直写 settings）。
+- **AdminView.vue**（FR-AUTH-017）：组件级二次守卫——`authState.user?.role !== 'admin'` 渲染 `a-result 403`（服务端 `require_admin` 才是权威，此处仅 UX）；三标签页：用户管理（a-table `#bodyCell` 内联角色 `a-select` 与启停 `a-switch`，乐观更新失败重拉回滚；**对自己一行的操作先 `Modal.confirm`，成功后调 `getMe()`+`setUser()` 刷新本地角色**，自我降级后菜单即时消失）；邀请管理（创建弹窗 → 一次性完整链接弹窗 `${origin}/#/register?invite=<token>` + 复制按钮，`navigator.clipboard` 不可用时回退 `execCommand`；**token 按邀请 id 缓存于本浏览器 localStorage（`quantpilot.invite_tokens`），列表页对仍待使用的邀请提供"复制链接"随时重拼，换浏览器/清站点数据后缓存丢失只能撤销重建——服务端依旧只存哈希（2026-09-22 增补）**；状态 `a-tag` 按推导值着色；撤销带确认）；注册设置（开关直读直写 settings）。
 - **Dashboard.vue**（FR-FE-002/003）：`activeMarket`（A/HK）切换；`Promise.all` 并行拉状态序列与主指数 K 线（A→`000001` 上证综指，HK→`HSI`），各自 `catch(() => null)` 容错（无训练记录时显示 Empty 提示"需先训练"）；摘要卡片四项（当前状态 Tag / 状态概率 / 训练时间 / 算法）；**bands computed** 是着色核心——把状态序列按 `state_label` 连续段折叠成 `{from, to, state}` 区间，且仅保留与 K 线日期有交集的段，另算 `bandsCoverage` 覆盖率 Tag（0 时提示"状态与 K 线日期未重叠"）。注意 `stateLabelMap` 只映射 0/1，K=3 时 label=2 显示为"状态2"且无色（TD-10 的前端侧表现）。
 - **EtfView.vue**（FR-FE-004）：a-table（代码/名称/跟踪标的/最新收盘/涨跌幅，pageSize 20）；行展开懒加载——`onExpand` 时 `getEtfKlines(code)` 并缓存进 `expandedKlines` Map，展开行内渲染 `KlineChart`（无状态着色 bands）；加载失败回滚展开态。类型瑕疵：`Set<number>`/`Map<number, ...>` 实际以 string code 为键（TD-12）。
 - **IndicatorView.vue**（FR-FE-005）：资产类型（etf/index/stock）/代码输入/复权模式三选择器 + MACD/RSI/BOLL 三开关；`watch([assetType, code, adjustMode])` 触发重查；默认 `etf 510300 forward limit=120`；数据喂给 `IndicatorChart`。
