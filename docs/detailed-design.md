@@ -837,6 +837,6 @@ package.json 无 test/lint 脚本，NFR-MAINT-002"前端最低限度验收清单
 
 | 日期 | 说明 |
 | --- | --- |
-| 2026-09-22 | 用户功能第二轮：§3.1 增 wechat router 行并更新 auth/admin 行、§3.2 增 wechat 服务、§4 增 ProfileView/WechatResultView 与登录微信入口、§5.1 矩阵增 `/auth/wechat/**` 行、§5.2 增微信凭据三项、§5.5 测试计数 165→193（20 文件）。**同日撤下微信扫码登录**：移除 wechat router/服务与前端入口，`user_identities` 表经迁移脚本清除，测试计数 193→180（19 文件）。见 docs/plans/2026-09-22-001。 |
-| 2026-09-21 | 用户管理功能：§3.1 路由表新增 admin router 与 require_admin、§3.1.1 register/login/me 行为更新、新增 §3.1.5 admin 内部实现、§3.2 增 invitations 服务、§3.14 增迁移脚本；§4 前端增 AdminView/管理菜单/api.admin.ts、Register 邀请参数；§5.1 鉴权矩阵增 `/admin/**` 行、§5.2 增 `INVITATION_EXPIRE_DAYS`、§5.5 测试计数 131→165（19 文件）；§9 TD-01 增处置注记。见 docs/plans/2026-09-21-001。 |
+| 2026-09-22 | 用户功能第二轮：§3.1 增 wechat router 行并更新 auth/admin 行、§3.2 增 wechat 服务、§4 增 ProfileView/WechatResultView 与登录微信入口、§5.1 矩阵增 `/auth/wechat/**` 行、§5.2 增微信凭据三项、§5.5 测试计数 165→193（20 文件）。**同日撤下微信扫码登录**：移除 wechat router/服务与前端入口，`user_identities` 表经迁移脚本清除，测试计数 193→180（19 文件）。见 docs/plans/archive/2026-09-22-001。 |
+| 2026-09-21 | 用户管理功能：§3.1 路由表新增 admin router 与 require_admin、§3.1.1 register/login/me 行为更新、新增 §3.1.5 admin 内部实现、§3.2 增 invitations 服务、§3.14 增迁移脚本；§4 前端增 AdminView/管理菜单/api.admin.ts、Register 邀请参数；§5.1 鉴权矩阵增 `/admin/**` 行、§5.2 增 `INVITATION_EXPIRE_DAYS`、§5.5 测试计数 131→165（19 文件）；§9 TD-01 增处置注记。见 docs/plans/archive/2026-09-21-001。 |
 | 2026-08-31 | 初版：基于代码现状逆向撰写，覆盖后端 5 域 24 子模块 + 前端全部视图/api 模块；含 4 张 mermaid 图（系统组件图、认证安全链路图、每日同步时序图、熔断状态机）、12 条 KDD、12 条技术债。**吸收并取代 `docs/frontend-design.md`**（该文件同日删除），并纠正其两处错误（不存在的 views/Home.vue、PrivateRoute 误述为路由守卫）。 |

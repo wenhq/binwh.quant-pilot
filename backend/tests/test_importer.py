@@ -207,3 +207,100 @@ def test_progress_to_dict_shape():
     assert set(d.keys()) >= {"total", "done", "succeeded", "failed", "skipped",
                              "running", "last_code", "last_source", "recent_errors"}
     assert d["total"] == 10 and d["running"] is False
+
+
+# ---- 重试语义与去重（2026-09-22 设计缺陷修复②，plan U2） ----
+
+
+async def test_import_task_returns_success_flag(sqlite_db, monkeypatch):
+    """_import_task 返回值: 有新行 True / 空数据 False / 失败 False(供重试判定成功)."""
+    factory = _make_session_factory(sqlite_db)
+    reset_progress()
+    registry = _FakeRegistry(
+        results={
+            "600519": FetchResult(df=_kline_df(), source="akshare"),
+            "000001": FetchResult(df=pd.DataFrame(), source=""),
+        },
+        errors={"300750": ConnectionError("source down")},
+    )
+
+    import app.services.data.importer as imp
+    async def fake_import_one(session, reg, asset_type, code, **kw):
+        if code in registry.errors:
+            raise registry.errors[code]
+        df = registry.results.get(code)
+        return (df.source if df else "", 0 if (df is None or df.df.empty) else len(df.df))
+
+    monkeypatch.setattr(imp, "_import_one", fake_import_one)
+    monkeypatch.setattr(imp.asyncio, "sleep", lambda *a, **kw: asyncio.sleep(0))
+
+    ok = await _import_task(factory, registry, {"asset_type": "stock", "code": "600519"}, 0.0)
+    empty = await _import_task(factory, registry, {"asset_type": "stock", "code": "000001"}, 0.0)
+    failed = await _import_task(factory, registry, {"asset_type": "stock", "code": "300750"}, 0.0)
+    assert (ok, empty, failed) == (True, False, False)
+
+
+async def test_repeated_failure_dedups_import_errors(sqlite_db, monkeypatch):
+    """Edge: 同一标的反复失败只保留一行待重试记录,error_msg 更新为最新,retried_at 保持 NULL."""
+    from sqlalchemy import select
+
+    factory = _make_session_factory(sqlite_db)
+    reset_progress()
+    registry = _FakeRegistry(results={}, errors={"300750": ConnectionError("first down")})
+
+    import app.services.data.importer as imp
+    async def fake_import_one(session, reg, asset_type, code, **kw):
+        raise registry.errors[code]
+
+    monkeypatch.setattr(imp, "_import_one", fake_import_one)
+    monkeypatch.setattr(imp.asyncio, "sleep", lambda *a, **kw: asyncio.sleep(0))
+
+    await _import_task(factory, registry, {"asset_type": "stock", "code": "300750"}, 0.0)
+    registry.errors["300750"] = ConnectionError("second down")
+    await _import_task(factory, registry, {"asset_type": "stock", "code": "300750"}, 0.0)
+
+    async with factory() as s:
+        rows = (await s.execute(
+            select(ImportError).where(ImportError.code == "300750")
+        )).scalars().all()
+    assert len(rows) == 1
+    assert "second down" in rows[0].error_msg
+    assert rows[0].retried_at is None  # 仍待重试
+
+
+async def test_retry_path_failure_updates_original_row(sqlite_db, monkeypatch):
+    """Edge: 重试路径(_err_id)失败时只更新原错误行,不插新行,retried_at 不动."""
+    from sqlalchemy import select
+
+    factory = _make_session_factory(sqlite_db)
+    reset_progress()
+
+    # 预置一条待重试错误行(模拟重试入口取出的记录)
+    async with factory() as s:
+        err = ImportError(asset_type="stock", code="300750", source="akshare", error_msg="old msg")
+        s.add(err)
+        await s.commit()
+        err_id = err.id
+
+    registry = _FakeRegistry(results={}, errors={"300750": ConnectionError("still down")})
+    import app.services.data.importer as imp
+    async def fake_import_one(session, reg, asset_type, code, **kw):
+        raise registry.errors[code]
+
+    monkeypatch.setattr(imp, "_import_one", fake_import_one)
+    monkeypatch.setattr(imp.asyncio, "sleep", lambda *a, **kw: asyncio.sleep(0))
+
+    ok = await _import_task(
+        factory, registry,
+        {"asset_type": "stock", "code": "300750", "_err_id": err_id, "source": "akshare"},
+        0.0,
+    )
+    assert ok is False
+
+    async with factory() as s:
+        rows = (await s.execute(
+            select(ImportError).where(ImportError.code == "300750")
+        )).scalars().all()
+    assert len(rows) == 1
+    assert "still down" in rows[0].error_msg
+    assert rows[0].retried_at is None  # 失败不回写 retried_at

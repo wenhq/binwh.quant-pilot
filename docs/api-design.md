@@ -136,6 +136,7 @@ Cookie 写入逻辑：`backend/app/routers/auth.py::_set_cookie`；Cookie 常量
 | 401 | 未认证或凭证无效 | 缺少/过期/伪造 access_token（`"未认证"` / `"无效凭证"` / `"用户无效"`）；refresh_token 缺失或无效 |
 | 403 | 已认证但权限不足 / 账号被禁用 | 非 admin 访问 `/api/admin/*`（`"需要管理员权限"`）；注册开关关闭且无有效邀请（`"注册已关闭,请使用邀请链接"`）；禁用账号尝试登录（`"账号已被禁用"`） |
 | 404 | 资源不存在 | 标的代码不在库（`"Stock not found"` / `"Index not found"` / `"ETF not found"`）；无 K 线数据（`"No kline data"`）；该市场无训练记录（`"无 {market} 的 run"`）；admin 修改/删除/撤销的目标不存在（`"用户不存在"` / `"邀请不存在"`） |
+| 409 | 资源冲突 / 重复操作 | 批量导入或重试已在后台执行（`"import already running"`，防重入见 §5.2/§5.3）；同一市场训练任务未结束（`"train already running for market A"`，见 §5.4） |
 | 422 | 请求参数校验失败（FastAPI/pydantic） | query 参数类型不符（如 `limit=abc`）、请求体缺字段、`role` 非 admin/user 取值。响应体为 `{"detail": [{"loc": [...], "msg": "...", "type": "..."}]}` |
 | 500 | 服务端错误 | 数据源抓取异常、同步训练管线失败（detail 为 `PipelineResult.error`）、指标实时回退路径未捕获异常 |
 
@@ -430,12 +431,12 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 - **成功响应** `200`：
   - 后台（默认）：`{ "status": "started", "background": true, "hint": "GET /data/import/progress" }`
   - 同步（`background=false`）：返回完整进度对象（结构同 4.3.8）。
-- **错误响应**：`422` — `background` 非布尔；`500` — 同步模式下数据库写入异常。后台模式的任务异常仅记录在进度对象与 `import_errors` 表，不在本次 HTTP 响应体现。
+- **错误响应**：`422` — `background` 非布尔；`409 {"detail": "import already running"}` — 已有批量导入/重试任务在后台执行（防重入，见 §5.2）；`500` — 同步模式下数据库写入异常。后台模式的任务异常仅记录在进度对象与 `import_errors` 表，不在本次 HTTP 响应体现。
 - **追溯**：FR-DATA-005、FR-DATA-007、FR-DATA-008、NFR-PERF-003、AC-12。
 
 #### 4.3.7 POST /api/data/import/retry
 
-重试 `import_errors` 表中 `retried_at IS NULL` 的失败标的，成功后回写 `retried_at`（断点续传，不重跑成功项）。
+重试 `import_errors` 表中 `retried_at IS NULL` 的失败标的（断点续传，不重跑成功项）。**重试成功**才回写该记录的 `retried_at`；重试仍失败则记录保持待重试状态（更新 `error_msg`，`retried_at` 保持 NULL，下次仍会纳入重试范围，database-design §3.14）。
 
 - **鉴权**：需登录。
 - **查询参数**：
@@ -446,7 +447,7 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 
 - **请求体**：无。
 - **成功响应** `200`：后台 `{ "status": "started", "background": true }`；同步返回进度对象（同 4.3.8）。
-- **错误响应**：`422` — 参数类型错误。
+- **错误响应**：`409 {"detail": "import already running"}` — 已有导入/重试任务在后台执行（防重入，见 §5.2）；`422` — 参数类型错误。
 - **追溯**：FR-DATA-007、NFR-PERF-003、AC-12。
 
 #### 4.3.8 GET /api/data/import/progress
@@ -488,7 +489,8 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 | `asset_type` | str | `etf` / `index` / `stock` | 其他值返回 400 |
 | `code` | str | 标的代码 | 如 `"510300"` / `"000300"` / `"600519"` |
 
-- **取数来源双通道**：优先读 `indicator_values` 预计算表（`source: "db"`）；无缓存记录时回退基于 K 线的实时计算（`source: "realtime"`，FR-IND-007/008）。`source` 字段显式告知调用方数据来源。
+- **取数来源双通道**：优先读 `indicator_values` 预计算表（`source: "db"`）；该标的在该 `adjust_mode` 下**无缓存记录**时回退基于 K 线的实时计算（`source: "realtime"`，FR-IND-007/008）。`source` 字段显式告知调用方数据来源。
+- **缓存口径一致（2026-09-22 修正）**：`indicator_values` 按复权口径分桶（`adjust_mode` 列，见 database-design §3.11）。读取缓存时按请求 `adjust_mode` 过滤——ETF 缓存桶为 `forward`、指数为 `none`；请求与缓存桶不匹配（如对指数请求 `backward`）时直接走实时计算，保证 K 线与指标**同口径**。
 - **复权**：`adjust_mode` 支持 `forward`（默认，前复权）/ `backward`（后复权）/ `none`（不复权）；无复权因子时按不复权处理（FR-IND-006）。
 
 #### 4.4.1 GET /api/indicators/{asset_type}/{code}/macd
@@ -499,7 +501,7 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `limit` | int | 120 | 最近 N 个交易日 |
-| `adjust_mode` | str | `"forward"` | `forward` / `backward` / `none`（仅实时路径生效） |
+| `adjust_mode` | str | `"forward"` | `forward` / `backward` / `none`（决定读哪个缓存桶或实时计算口径） |
 | `fast` | int | 12 | MACD 快线周期（仅实时路径生效） |
 | `slow` | int | 26 | MACD 慢线周期（仅实时路径生效） |
 | `signal` | int | 9 | 信号线周期（仅实时路径生效） |
@@ -607,7 +609,7 @@ K 线 + 全部指标一次返回（前端图表渲染主接口）。指标值含
 - **`market` 路径参数取值枚举**：`"A"`（A 股，多指数融合：上证综指+深证成指合成主序列，宏观代理 CN10Y/USDCNY）与 `"HK"`（港股，恒生指数，宏观代理 US10Y）。枚举以 `backend/app/services/market_regime/config.py::MARKET_CONFIGS = {"A": ..., "HK": ...}` 为准。
 - **管线**：特征工程（多周期收益率 5/21/63 + ewm span=21 实现波动率 + 宏观一阶差分 + 价差对数变化）→ PCA（累计方差 0.95）→ HMM（默认 3 状态，random_state=42 保证可复现）→ LogisticRegression（t+1 状态预测）→ 评估 → 落库（FR-REGIME-002/003）。
 - **可选加载**：`hmmlearn` 的 import 延迟至训练函数内执行——查询端点（states/runs）不依赖 hmmlearn，训练端点在依赖缺失环境不可用（FR-REGIME-007、AC-08）。
-- **重训语义**：每次训练**追加**一条 `regime_runs` 记录并按新 `run_id` 写入该次逐日状态 `regime_states`（同一 run_id 重写为删除后重插，幂等）；历史 run 不被覆盖，可回溯。查询端点始终取**最新一次 run**。无训练任务取消端点：重复触发会产生并行训练任务（后者完成时间随机），以最后完成者落库。
+- **重训语义**：每次训练**追加**一条 `regime_runs` 记录并按新 `run_id` 写入该次逐日状态 `regime_states`（同一 run_id 重写为删除后重插，幂等）；历史 run 不被覆盖，可回溯。查询端点始终取**最新一次 run**。无训练任务取消端点；同一市场已有后台训练在跑时重复触发返回 409（防重入，见 §5.4）。
 
 #### 4.5.1 POST /api/market_regime/train/{market}
 
@@ -640,6 +642,7 @@ K 线 + 全部指标一次返回（前端图表渲染主接口）。指标值含
 
 - **错误响应**：
   - `400 {"detail": "market 必须是 A 或 HK"}`；
+  - `409 {"detail": "train already running for market A"}` — 该市场已有后台训练任务未结束（防重入，见 §5.4）；
   - `500 {"detail": "<管线错误信息>"}` — 同步模式下训练失败（`PipelineResult.error`），如特征矩阵为空、hmmlearn 缺失；
   - `422` — `background` 非布尔。
   - 后台模式失败不体现在本次响应，只能通过 `/runs/{market}` 观察不到新 run 来发现。
@@ -763,12 +766,12 @@ K 线 + 全部指标一次返回（前端图表渲染主接口）。指标值含
 #### 4.6.5 POST /api/admin/invitations
 
 - **请求体**：`InvitationCreateRequest { "note"?: string(≤200) }`。
-- **成功响应** `201`：`{ "id", "token", "expires_at", "note" }` —— **token 明文仅在此响应出现一次**（数据库只存 SHA-256 哈希，链接无法事后找回，只能撤销重建）；有效期由 `invitation_expire_days`（默认 7 天）计算。
+- **成功响应** `201`：`{ "id", "token", "expires_at", "note" }` —— **token 明文仅在此响应出现一次**（数据库只存 SHA-256 哈希；前端将其缓存于本浏览器 localStorage 以支持事后再次复制，换浏览器或清站点数据后无法找回，只能撤销重建）；有效期由 `invitation_expire_days`（默认 7 天）计算。
 - **追溯**：FR-AUTH-014。
 
 #### 4.6.6 GET /api/admin/invitations
 
-- **成功响应** `200`（按 id 倒序；**不含 token/token_hash**）：
+- **成功响应** `200`（按 id 倒序；**不含 token/token_hash**，待使用邀请的完整链接由前端从本机缓存重拼）：
 
 ```json
 { "invitations": [ { "id": 1, "note": "邀请同事", "status": "pending", "created_at": "...", "expires_at": "..." } ] }
@@ -817,15 +820,18 @@ K 线 + 全部指标一次返回（前端图表渲染主接口）。指标值含
 | `import_rate_seconds` | 2.0 | 每标的取数后强制 sleep，全部导入（约 40 标的、并发 2）耗时分钟级；`background=false` 会长时间占用请求 |
 | `import_concurrency` | 2 | progress 的推进速度上限；`import/retry` 固定并发 2 |
 | 熔断阈值/冷却（国信备用源，FR-DATA-004） | 连续失败 5 次 / 冷却 300 秒 | 熔断期间该源标的中止取数并写入 `import_errors`，表现为 progress 中 `failed` 上升、`recent_errors` 出现对应记录；冷却后 `/import/retry` 可恢复 |
-| `import_errors` + `retried_at` | — | `/import/retry` 只处理 `retried_at IS NULL` 的记录，重试成功回写时间戳，实现断点续传（NFR-PERF-003、AC-12） |
+| `import_errors` + `retried_at` | — | `/import/retry` 只处理 `retried_at IS NULL` 的记录；**重试成功**才回写时间戳（失败保持待重试并更新 `error_msg`），实现断点续传（NFR-PERF-003、AC-12） |
 
 K 线入库统一 upsert（`ON DUPLICATE KEY UPDATE`）语义：重复触发 `/import/batch` 或调度重试不产生重复行，最新值覆盖旧行（FR-DATA-009、NFR-REL-003、AC-03）。
+
+**防重入（2026-09-22 增补）**：`/import/batch` 与 `/import/retry` 共享进程级运行态（后台任务句柄 + progress 单例）。触发时若已有导入/重试任务未结束，返回 `409 {"detail": "import already running"}`，不再叠加并发任务（此前重复点击会并发跑两份导入且互相清零进度）。调度器（每日 15:05）触发的内部同步不受此守卫约束，但与手动触发互斥同理适用。
 
 ### 5.4 train 接口的同步/异步语义
 
 - `background`（bool query，默认 `true`）决定语义：`true` 即 `asyncio.create_task` 立即返回 `{"status": "started"}` + `hint` 指引轮询端点；`false` 则 HTTP 请求阻塞至训练结束，直接返回 `run_id/rows/metrics` 结果或 `500` + 错误详情。
 - 选择默认异步的原因：单市场训练涉及全量特征工程 + PCA + HMM 拟合，耗时数十秒量级，同步调用易受网关/浏览器超时限制；异步的进度可通过 `/runs/{market}`（新 run 是否出现）与 `/states/{market}` 观测。
 - 训练是**追加式**的：每次成功产生新 `RegimeRun`，states 归属该 run；查询永远读最新 run，因此重训即"上线新版本模型"，历史可回溯但不自动回滚。
+- **防重入（2026-09-22 增补）**：同一 `market` 的后台训练任务未结束时再次触发 `/train/{market}` 返回 `409 {"detail": "train already running for market A"}`；`/train_all` 在任一市场仍在训练时返回 409。（此前重复触发会产生并行训练任务，以最后完成者落库，结果不确定。）
 - 后台任务的异常不推送（无 WebSocket/轮询任务状态端点），只能间接判断——这是当前接口面的已知留白。
 
 ### 5.5 token 结构现状说明
@@ -881,15 +887,17 @@ const api = axios.create({
 
 - **提取方式**：逐文件通读 5 个 router 源码（`backend/app/routers/health.py`、`auth.py`、`data.py`、`indicators.py`、`market_regime.py`）提取装饰器路径、函数签名、query 参数默认值与返回 dict 字段；请求/响应模型与 `backend/app/schemas/auth.py` 核对（注意：仅 auth 模块有 pydantic 请求模型，其余端点请求体为空、响应为内联 dict，字段以源码 return 语句为准）；鉴权链路与 `backend/app/core/dependencies.py`、`backend/app/services/auth/{config,security}.py`、`backend/app/config.py` 核对；限速/熔断参数与 `backend/app/services/data/importer.py` 核对；训练语义与 `backend/app/services/market_regime/{pipeline,persist,config}.py` 核对；前端契约与 `frontend/src/api/*.ts`、`frontend/vite.config.ts`、`frontend/nginx.conf` 核对。
 - **与 OpenAPI 的关系**：FastAPI 自带 OpenAPI 文档，需**直连后端**访问 `http://<backend-host>:8000/docs`（Swagger UI）或 `/openapi.json`（机器可读 schema）。注意：生产 nginx 仅反代 `/api/` 路径，`/docs` 与 `/openapi.json` **不**在 `/api/docs` 下、也不经代理暴露，从浏览器前端域访问不到，验证时应直连后端 8000 端口。
-- **鉴权矩阵核对**：矩阵（2.4 节）与 FR-AUTH-007 及验收标准 AC-02 对应——三个业务 router 均以 `dependencies=[Depends(get_current_user)]` 路由级声明鉴权，`/api/health` 与 auth 的 register/login/refresh/logout 公开，`/auth/me` 端点级依赖鉴权。
+- **鉴权矩阵核对**：矩阵（2.4 节）与 FR-AUTH-007 及验收标准 AC-02 对应——三个业务 router 均以 `dependencies=[Depends(get_current_user)]` 路由级声明鉴权，`/api/health` 与 auth 的 register/login/refresh/logout/registration-status 公开，`/auth/me` 端点级依赖鉴权。
 - **本文档编写期间确认并已修复的代码缺陷**：`indicators.py` `/all` 实时回退路径曾引用未导入的 `keltner`/`atr`（见 4.4.4，已修复并加回归测试）。**仍开放的加固项**：access/refresh token claims 同构无 `typ`（见 5.5）。
 
 ## 8. 变更日志
 
 | 日期 | 版本 | 变更说明 |
 | --- | --- | --- |
-| 2026-09-22 | v2.3 | 移除微信扫码登录（/api/auth/wechat/* 四端点与 FR-AUTH-023 一并撤下，settings 回到单键）；端点 38 → 34。见 docs/plans/2026-09-22-001 与 requirements 变更日志。 |
-| 2026-09-22 | v2.2 | 用户功能第二轮：端点 29 → 38（auth 增 change-password/profile/wechat 四端点，admin 增 delete/reset-password）；鉴权矩阵引入微信回调公开端点（state+code 防护）；§4.2 增 4.2.6~4.2.8 规格；§4.6 增 4.6.3/4.6.4 并顺延编号；§3.2 错误码补原密码错误/邮箱已被使用/未绑定微信。见 docs/plans/2026-09-22-001。 |
-| 2026-09-21 | v2.1 | 用户管理功能：端点 22 → 29（新增 §4.6 admin 七端点）；鉴权矩阵引入"需管理员"（require_admin，403 语义）；`/auth/register` 增加注册开关/邀请门控与首用户 admin 规则；`/auth/login` 增加禁用 403；`/auth/me` 增 `role`；§3.2 错误码表新增 403。见 docs/plans/2026-09-21-001。 |
+| 2026-09-22 | v2.5 | 设计缺陷修复四项：§4.4 指标缓存按 `adjust_mode` 分桶读取（与请求口径一致，不匹配时回退实时计算，database-design §3.11 同步加列）；`/import/batch`、`/import/retry`、`/train/{market}`、`/train_all` 增加防重入守卫，重复触发返回 `409`（§3.2/§5.3/§5.4）；`/import/retry` 语义修正为"仅成功回写 `retried_at`"。端点数不变。 |
+| 2026-09-22 | v2.4 | 新增公开只读端点 `GET /api/auth/registration-status`（端点 34 → 35）：登录页据此显隐"立即注册"入口、注册页提示"注册已关闭"，语义与 `/auth/register` 开关判定一致；§2.4 鉴权矩阵与 §4.2 增 4.2.0 规格。 |
+| 2026-09-22 | v2.3 | 移除微信扫码登录（/api/auth/wechat/* 四端点与 FR-AUTH-023 一并撤下，settings 回到单键）；端点 38 → 34。见 docs/plans/archive/2026-09-22-001 与 requirements 变更日志。 |
+| 2026-09-22 | v2.2 | 用户功能第二轮：端点 29 → 38（auth 增 change-password/profile/wechat 四端点，admin 增 delete/reset-password）；鉴权矩阵引入微信回调公开端点（state+code 防护）；§4.2 增 4.2.6~4.2.8 规格；§4.6 增 4.6.3/4.6.4 并顺延编号；§3.2 错误码补原密码错误/邮箱已被使用/未绑定微信。见 docs/plans/archive/2026-09-22-001。 |
+| 2026-09-21 | v2.1 | 用户管理功能：端点 22 → 29（新增 §4.6 admin 七端点）；鉴权矩阵引入"需管理员"（require_admin，403 语义）；`/auth/register` 增加注册开关/邀请门控与首用户 admin 规则；`/auth/login` 增加禁用 403；`/auth/me` 增 `role`；§3.2 错误码表新增 403。见 docs/plans/archive/2026-09-21-001。 |
 | 2026-08-31 | v2.0 | 全文重写：覆盖 22 个端点的路径/参数/请求响应 schema/错误码，新增认证时序图与鉴权矩阵总表（health 公开、auth 4 公开 + me 需登录、data/indicators/market_regime 全量需登录）；补充限速/熔断对接口行为的映射、train 同步/异步语义、前端 401 单飞契约与 OpenAPI 对照说明。编写期间发现的 indicators `/all` 未导入缺陷与 Cookie secure 硬编码已在同批改造中修复，文档记录其修复状态；token claims 同构问题留作开放加固项。 |
 | — | v1.0 | 初版仅含路由清单表与认证流程文字描述（无参数、无 schema、无错误码、无 FR 追溯）。 |

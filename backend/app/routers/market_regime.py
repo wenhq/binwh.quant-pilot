@@ -46,6 +46,9 @@ async def train_market(market: str, background: bool = True):
     if market not in ("A", "HK"):
         raise HTTPException(status_code=400, detail="market 必须是 A 或 HK")
     if background:
+        running = _bg_tasks.get(f"train_{market}")
+        if running is not None and not running.done():
+            raise HTTPException(status_code=409, detail=f"train already running for market {market}")
         _bg_tasks[f"train_{market}"] = asyncio.create_task(_run_bg(market))
         return {
             "status": "started",
@@ -71,6 +74,10 @@ async def train_market(market: str, background: bool = True):
 async def train_all(background: bool = True):
     """触发 A + HK 两市场训练 (各自独立, 某市场失败不影响另一市场)."""
     if background:
+        for market in ("A", "HK"):
+            running = _bg_tasks.get(f"train_{market}")
+            if running is not None and not running.done():
+                raise HTTPException(status_code=409, detail=f"train already running for market {market}")
         _bg_tasks["train_all"] = asyncio.create_task(_run_all_bg())
         return {"status": "started", "hint": "GET /api/market_regime/runs/A"}
     from app.services.market_regime.pipeline import run_all_markets

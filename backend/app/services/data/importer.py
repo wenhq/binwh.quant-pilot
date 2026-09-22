@@ -4,7 +4,9 @@
 1. 从 universe 拿标的 (沪深300个股 + 核心指数/ETF + 宏观代理).
 2. 对每个标的: registry 取数 → upsert 元数据行 → upsert 日线 (UNIQUE 防重).
 3. asyncio.Semaphore(concurrency) 控并发 + 每次取数后 sleep(rate) 避免封 IP.
-4. 取数失败/空 → 写 import_errors (code+asset_type+source+msg), retried_at IS NULL 供重试.
+4. 取数失败/空 → 写 import_errors (code+asset_type+source+msg), retried_at IS NULL 供重试;
+   同一 (asset_type, code) 已有待重试行时只更新 error_msg 不插新行 (去重).
+   重试仅成功时回写 retried_at, 失败保持 NULL (下次仍会重试).
 5. 进度通过 progress dict + 日志暴露 (供 status 端点轮询).
 
 akshare/guosen 是同步阻塞库 → run_in_executor 包装.
@@ -305,8 +307,13 @@ async def run_import(
     return prog
 
 
-async def _import_task(session_factory, registry: DataSourceRegistry, task: dict, rate: float) -> None:
-    """单个标的导入任务: 取数 → 写库 → 记错误 → 更新进度 → sleep 限速."""
+async def _import_task(session_factory, registry: DataSourceRegistry, task: dict, rate: float) -> bool:
+    """单个标的导入任务: 取数 → 写库 → 记错误 → 更新进度 → sleep 限速.
+
+    返回是否成功导入(有新行写入);失败或取到空数据返回 False。
+    失败记录 import_errors 时去重: 同一 (asset_type, code) 已有 retried_at IS NULL
+    的待重试行则只更新 error_msg,不再插新行(防反复失败堆积,见 docs/database-design.md §3.14)。
+    """
     prog = get_progress()
     loop = asyncio.get_running_loop()
     asset_type = task["asset_type"]
@@ -326,8 +333,9 @@ async def _import_task(session_factory, registry: DataSourceRegistry, task: dict
         prog.last_source = source
         if n > 0:
             prog.succeeded += 1
-        else:
-            prog.skipped += 1  # 取到空 df (可能源端无该标的), 不算失败
+            return True
+        prog.skipped += 1  # 取到空 df (可能源端无该标的), 不算失败
+        return False
     except Exception as e:
         msg = f"{type(e).__name__}: {e}"[:500]
         logger.warning("import failed %s %s: %s", asset_type, code, msg)
@@ -335,10 +343,28 @@ async def _import_task(session_factory, registry: DataSourceRegistry, task: dict
         prog.failed += 1
         prog.errors.append({"asset_type": asset_type, "code": code, "error": msg})
         async with session_factory() as session:
-            session.add(ImportError(
-                asset_type=asset_type, code=code, source=task.get("source"), error_msg=msg,
-            ))
+            if task.get("_err_id") is not None:
+                # 重试路径: 失败时更新原错误行,保持其待重试状态(retried_at 不动)
+                err = await session.get(ImportError, task["_err_id"])
+                if err:
+                    err.error_msg = msg
+            else:
+                # 普通导入路径: 已有待重试行则更新,否则插新行
+                pending = (await session.execute(
+                    select(ImportError).where(
+                        ImportError.asset_type == asset_type,
+                        ImportError.code == code,
+                        ImportError.retried_at.is_(None),
+                    )
+                )).scalars().first()
+                if pending:
+                    pending.error_msg = msg
+                else:
+                    session.add(ImportError(
+                        asset_type=asset_type, code=code, source=task.get("source"), error_msg=msg,
+                    ))
             await session.commit()
+        return False
     finally:
         # 限速: 每次取数后 sleep, 避免高频触发反爬封 IP.
         if rate > 0:
@@ -366,8 +392,10 @@ async def retry_errors(session_factory, registry: DataSourceRegistry | None = No
 
     async def handle(task: dict) -> None:
         async with sem:
-            await _import_task(session_factory, registry, task, settings.import_rate_seconds)
-            # 标记该错误已重试.
+            ok = await _import_task(session_factory, registry, task, settings.import_rate_seconds)
+            if not ok:
+                return  # 重试失败: 记录保持 retried_at IS NULL(错误行已更新 error_msg), 下次仍会重试
+            # 重试成功: 回写 retried_at, 该记录退出待重试池.
             async with session_factory() as s:
                 err = await s.get(ImportError, task["_err_id"])
                 if err:

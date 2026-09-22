@@ -43,11 +43,12 @@ def _calc_indicators(df: pd.DataFrame, adjust_mode: str) -> pd.DataFrame:
     return df
 
 
-def _build_row(code: str, asset_type: str, row: pd.Series) -> dict:
+def _build_row(code: str, asset_type: str, adjust_mode: str, row: pd.Series) -> dict:
     """Build a dict for bulk insert from a DataFrame row."""
     return {
         "asset_type": asset_type,
         "code": code,
+        "adjust_mode": adjust_mode,
         "trade_date": row["trade_date"],
         "macd_dif": round(row["macd_dif"], 6) if pd.notna(row.get("macd_dif")) else None,
         "macd_dea": round(row["macd_dea"], 6) if pd.notna(row.get("macd_dea")) else None,
@@ -143,7 +144,7 @@ async def _backfill_one(
         df = _calc_indicators(df, adjust_mode)
         df = df.dropna(subset=["macd_dif", "rsi", "boll_upper", "keltner_upper", "atr"], how="all")
 
-        records = [_build_row(code, asset_type, row) for _, row in df.iterrows()]
+        records = [_build_row(code, asset_type, adjust_mode, row) for _, row in df.iterrows()]
         if not records:
             logger.warning(f"No valid indicator rows for {asset_type} {code}")
             return
@@ -151,6 +152,7 @@ async def _backfill_one(
         await session.execute(delete(IndicatorValue).where(
             IndicatorValue.asset_type == asset_type,
             IndicatorValue.code == code,
+            IndicatorValue.adjust_mode == adjust_mode,
         ))
         session.add_all([IndicatorValue(**r) for r in records])
         await session.commit()

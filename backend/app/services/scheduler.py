@@ -229,9 +229,11 @@ async def _recalc_indicators(session, asset_type: str, entity_id: int, code: str
     if df.empty:
         return 0
 
+    # 仅替换同一复权口径的桶 (indicator_values 按 adjust_mode 分桶, 见 docs/database-design.md §3.11)
     await session.execute(delete(IndicatorValue).where(
         IndicatorValue.asset_type == asset_type,
         IndicatorValue.code == code,
+        IndicatorValue.adjust_mode == adjust_mode,
     ))
 
     records = []
@@ -239,6 +241,7 @@ async def _recalc_indicators(session, asset_type: str, entity_id: int, code: str
         records.append({
             "asset_type": asset_type,
             "code": code,
+            "adjust_mode": adjust_mode,
             "trade_date": row["trade_date"],
             "macd_dif": round(row["macd_dif"], 6) if pd.notna(row.get("macd_dif")) else None,
             "macd_dea": round(row["macd_dea"], 6) if pd.notna(row.get("macd_dea")) else None,

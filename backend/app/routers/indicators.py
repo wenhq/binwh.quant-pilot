@@ -98,15 +98,21 @@ async def _load_klines(
 
 
 async def _load_indicators(
-    asset_type: str, code: str, limit: int = 120
+    asset_type: str, code: str, limit: int = 120, adjust_mode: str = "forward"
 ) -> list[dict[str, Any]] | None:
-    """Try loading indicators from indicator_values table. Returns None if empty."""
+    """Try loading indicators from indicator_values table for the given adjust_mode.
+
+    Returns None if no cached rows for this bucket (caller falls back to realtime
+    computation) — keeps kline and indicator adjustment consistent, see
+    docs/database-design.md §3.11.
+    """
     async with AsyncSessionLocal() as session:
         q = (
             select(IndicatorValue)
             .where(
                 IndicatorValue.asset_type == asset_type,
                 IndicatorValue.code == code,
+                IndicatorValue.adjust_mode == adjust_mode,
             )
             .order_by(IndicatorValue.trade_date.desc())
             .limit(limit)
@@ -146,7 +152,7 @@ async def get_macd(
     signal: int = 9,
 ):
     """Return MACD indicator (DIF/DEA/HIST) for the given asset."""
-    ind = await _load_indicators(asset_type, code, limit)
+    ind = await _load_indicators(asset_type, code, limit, adjust_mode)
     if ind:
         data = [
             {"trade_date": r["trade_date"], "dif": r["macd_dif"], "dea": r["macd_dea"], "hist": r["macd_hist"]}
@@ -172,7 +178,7 @@ async def get_rsi(
     period: int = 14,
 ):
     """Return RSI indicator for the given asset."""
-    ind = await _load_indicators(asset_type, code, limit)
+    ind = await _load_indicators(asset_type, code, limit, adjust_mode)
     if ind:
         data = [
             {"trade_date": r["trade_date"], "rsi": r["rsi"]}
@@ -199,7 +205,7 @@ async def get_boll(
     std_dev: float = 2.0,
 ):
     """Return Bollinger Bands for the given asset."""
-    ind = await _load_indicators(asset_type, code, limit)
+    ind = await _load_indicators(asset_type, code, limit, adjust_mode)
     if ind:
         data = [
             {
@@ -240,7 +246,7 @@ async def get_all_indicators(
     boll_std: float = 2.0,
 ):
     """Return klines + all indicators in one call (for frontend chart rendering)."""
-    ind = await _load_indicators(asset_type, code, limit)
+    ind = await _load_indicators(asset_type, code, limit, adjust_mode)
     df = await _load_klines(asset_type, code, limit, adjust_mode)
 
     if ind:
