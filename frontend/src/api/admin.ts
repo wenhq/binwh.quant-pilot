@@ -35,12 +35,24 @@ export async function revokeInvitation(id: number): Promise<void> {
   await api.post(`/admin/invitations/${id}/revoke`)
 }
 
+export async function deleteUser(id: number): Promise<void> {
+  await api.delete(`/admin/users/${id}`)
+}
+
+export async function resetUserPassword(id: number): Promise<{ id: number; username: string; temporary_password: string }> {
+  const { data } = await api.post(`/admin/users/${id}/reset-password`)
+  return data
+}
+
 export async function getSettings(): Promise<AdminSettings> {
   const { data } = await api.get('/admin/settings')
   return data
 }
 
-export async function updateSettings(registrationOpen: boolean): Promise<AdminSettings> {
-  const { data } = await api.patch('/admin/settings', { registration_open: registrationOpen })
+export async function updateSettings(payload: {
+  registration_open?: boolean
+  wechat_login_enabled?: boolean
+}): Promise<AdminSettings> {
+  const { data } = await api.patch('/admin/settings', payload)
   return data
 }

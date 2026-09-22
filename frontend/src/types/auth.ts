@@ -5,6 +5,8 @@ export interface UserInfo {
   username: string
   is_active: boolean
   role: UserRole
+  email: string | null
+  nickname: string | null
 }
 
 export interface AdminUserRow {
@@ -23,6 +25,16 @@ export interface AdminUserPatchResult {
   is_active: boolean
 }
 
+export interface AdminSettings {
+  registration_open: boolean
+  wechat_login_enabled: boolean
+}
+
+export interface WechatBindStatus {
+  bound: boolean
+  wechat_nickname: string | null
+}
+
 export type InvitationStatus = 'pending' | 'used' | 'expired' | 'revoked'
 
 export interface InvitationRow {
@@ -38,8 +50,4 @@ export interface CreateInvitationResult {
   token: string
   expires_at: string
   note: string | null
-}
-
-export interface AdminSettings {
-  registration_open: boolean
 }

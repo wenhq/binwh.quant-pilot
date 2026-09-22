@@ -1,13 +1,31 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
-import { login } from '../api/auth'
-import { setUser } from '../stores/auth'
+import { WechatOutlined } from '@ant-design/icons-vue'
+import { login, getWechatLoginUrl } from '../api/auth'
 
 const router = useRouter()
 const loading = ref(false)
 const formData = ref({ username: '', password: '' })
+
+// 微信登录入口仅在服务端开关+凭据就绪时展示(login-url 403 则隐藏)
+const wechatUrl = ref('')
+const wechatReady = ref(false)
+
+onMounted(async () => {
+  try {
+    const { url } = await getWechatLoginUrl()
+    wechatUrl.value = url
+    wechatReady.value = true
+  } catch {
+    wechatReady.value = false
+  }
+})
+
+function handleWechatLogin() {
+  if (wechatUrl.value) window.location.href = wechatUrl.value
+}
 
 async function handleLogin() {
   if (!formData.value.username || !formData.value.password) {
@@ -16,7 +34,7 @@ async function handleLogin() {
   }
   loading.value = true
   try {
-    const data = await login(formData.value.username, formData.value.password)
+    await login(formData.value.username, formData.value.password)
     message.success('登录成功')
     router.push('/')
   } catch (e: any) {
@@ -39,6 +57,12 @@ async function handleLogin() {
         </a-form-item>
         <a-form-item>
           <a-button type="primary" html-type="submit" :loading="loading" block size="large">登录</a-button>
+        </a-form-item>
+        <a-divider v-if="wechatReady" plain style="margin: 4px 0 12px">或</a-divider>
+        <a-form-item v-if="wechatReady">
+          <a-button block size="large" style="background: #07c160; color: #fff" @click="handleWechatLogin">
+            <WechatOutlined /> 微信扫码登录
+          </a-button>
         </a-form-item>
         <div class="register-link">
           还没有账号？<RouterLink to="/register">立即注册</RouterLink>

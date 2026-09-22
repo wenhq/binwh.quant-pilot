@@ -5,9 +5,11 @@ import { authState, setUser } from '../stores/auth'
 import { getMe } from '../api/auth'
 import {
   createInvitation,
+  deleteUser,
   getInvitations,
   getSettings,
   getUsers,
+  resetUserPassword,
   revokeInvitation,
   updateSettings,
   updateUser,
@@ -36,6 +38,7 @@ const userColumns = [
   { title: '角色', key: 'role', width: 130 },
   { title: '状态', key: 'is_active', width: 110 },
   { title: '创建时间', key: 'created_at', width: 170 },
+  { title: '操作', key: 'action', width: 150 },
 ]
 
 function formatTime(value: string | null): string {
@@ -114,6 +117,67 @@ function onActiveChange(record: AdminUserRow, checked: boolean) {
   } else {
     apply()
   }
+}
+
+// ---- 删除与重置密码(U3) ----
+
+const resetResultOpen = ref(false)
+const resetUsername = ref('')
+const resetTempPassword = ref('')
+
+function handleDeleteUser(record: AdminUserRow) {
+  Modal.confirm({
+    title: '删除用户',
+    content: `确认物理删除用户「${record.username}」吗?其创建的邀请将一并删除,此操作不可恢复。`,
+    okText: '删除',
+    okType: 'danger',
+    cancelText: '取消',
+    onOk: async () => {
+      try {
+        await deleteUser(record.id)
+        message.success('已删除')
+        await loadUsers()
+      } catch (e: any) {
+        message.error(detailOf(e, '删除失败'))
+      }
+    },
+  })
+}
+
+function handleResetPassword(record: AdminUserRow) {
+  Modal.confirm({
+    title: '重置密码',
+    content: `将为「${record.username}」生成新的临时密码,原密码立即失效。`,
+    okText: '重置',
+    cancelText: '取消',
+    onOk: async () => {
+      try {
+        const result = await resetUserPassword(record.id)
+        resetUsername.value = result.username
+        resetTempPassword.value = result.temporary_password
+        resetResultOpen.value = true
+      } catch (e: any) {
+        message.error(detailOf(e, '重置失败'))
+      }
+    },
+  })
+}
+
+async function copyResetPassword() {
+  try {
+    await navigator.clipboard.writeText(resetTempPassword.value)
+    message.success('已复制')
+    return
+  } catch {
+    // http 部署(非安全上下文)回退
+  }
+  const ta = document.createElement('textarea')
+  ta.value = resetTempPassword.value
+  document.body.appendChild(ta)
+  ta.select()
+  document.execCommand('copy')
+  ta.remove()
+  message.success('已复制')
 }
 
 // ---- 邀请管理 ----
@@ -210,10 +274,13 @@ function handleRevoke(record: InvitationRow) {
 
 // ---- 注册设置 ----
 const registrationOpen = ref(true)
+const wechatEnabled = ref(false)
 
 async function loadSettings() {
   try {
-    registrationOpen.value = (await getSettings()).registration_open
+    const s = await getSettings()
+    registrationOpen.value = s.registration_open
+    wechatEnabled.value = s.wechat_login_enabled
   } catch (e: any) {
     message.error(detailOf(e, '加载设置失败'))
   }
@@ -221,11 +288,22 @@ async function loadSettings() {
 
 async function onRegistrationOpenChange(checked: boolean) {
   try {
-    const s = await updateSettings(checked)
+    const s = await updateSettings({ registration_open: checked })
     registrationOpen.value = s.registration_open
     message.success(s.registration_open ? '已开放注册' : '已关闭注册(仅邀请可注册)')
   } catch (e: any) {
     await loadSettings() // 失败回滚开关状态
+    message.error(detailOf(e, '设置失败'))
+  }
+}
+
+async function onWechatEnabledChange(checked: boolean) {
+  try {
+    const s = await updateSettings({ wechat_login_enabled: checked })
+    wechatEnabled.value = s.wechat_login_enabled
+    message.success(s.wechat_login_enabled ? '已开启微信登录' : '已关闭微信登录')
+  } catch (e: any) {
+    await loadSettings()
     message.error(detailOf(e, '设置失败'))
   }
 }
@@ -271,8 +349,26 @@ onMounted(() => {
             <template v-else-if="column.key === 'created_at'">
               {{ formatTime(record.created_at) }}
             </template>
+            <template v-else-if="column.key === 'action'">
+              <a-space>
+                <a-button type="link" size="small" @click="handleResetPassword(record)">重置密码</a-button>
+                <a-button type="link" danger size="small" @click="handleDeleteUser(record)">删除</a-button>
+              </a-space>
+            </template>
           </template>
         </a-table>
+
+        <a-modal v-model:open="resetResultOpen" title="密码已重置" :footer="null">
+          <a-alert
+            type="warning"
+            show-icon
+            message="临时密码仅显示这一次,请立即复制并告知该用户;建议其登录后尽快自行修改。"
+            style="margin-bottom: 12px"
+          />
+          <p class="modal-hint">用户:{{ resetUsername }}</p>
+          <a-typography-paragraph copyable :content="resetTempPassword" class="invite-link" />
+          <a-button type="primary" block @click="copyResetPassword">复制临时密码</a-button>
+        </a-modal>
       </a-tab-pane>
 
       <a-tab-pane key="invitations" tab="邀请管理">
@@ -351,6 +447,18 @@ onMounted(() => {
             checked-children="开"
             un-checked-children="关"
             @change="(checked: boolean) => onRegistrationOpenChange(checked)"
+          />
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">微信扫码登录</div>
+            <div class="setting-desc">需在服务端配置微信开放平台凭据;未配置时登录页不展示入口。</div>
+          </div>
+          <a-switch
+            :checked="wechatEnabled"
+            checked-children="开"
+            un-checked-children="关"
+            @change="(checked: boolean) => onWechatEnabledChange(checked)"
           />
         </div>
       </a-tab-pane>

@@ -99,7 +99,8 @@ function handleMenuClick(e: any) {
             <MenuUnfoldOutlined v-else />
           </button>
           <div class="user-info">
-            <span>欢迎，{{ authState.user?.username }}</span>
+            <span>欢迎，{{ authState.user?.nickname || authState.user?.username }}</span>
+            <a-button type="link" @click="router.push('/profile')">个人设置</a-button>
             <a-button type="link" @click="handleLogout">退出</a-button>
           </div>
         </Header>
