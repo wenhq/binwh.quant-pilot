@@ -44,10 +44,12 @@ SQLAlchemy 类型 → MySQL 类型映射（下文列定义表格均使用 MySQL 
 ### 1.3 连接串（占位符示例）
 
 ```env
+# 目标写法（utf8mb4，见 4.5 为什么应该显式带 charset）
 DATABASE_URL=mysql+aiomysql://user:password@your-rds-host.mysql.rds.aliyuncs.com:3306/stockdb?charset=utf8mb4
 ```
 
 > 真实主机、账号、口令一律经 `.env` 注入（FR-DEPLOY-003 / NFR-SEC-004），文档与代码仓库中不得出现。
+> **实况偏差（2026-09-22 核对）**：真实 `backend/.env` 的连接串**未带** `?charset=utf8mb4`，表字符集因此继承库默认 utf8mb3——详见 4.5 的修复方向。
 
 ### 1.4 驱动名的事实核查
 
@@ -308,14 +310,15 @@ erDiagram
 
 ### 3.11 indicator_values
 
-**用途**：技术指标宽表，一行汇聚 (asset_type, code, trade_date) 下全部指标。导入完成后按标的**全量重算并整体替换**（先删该标的全部行再插，`scheduler.py` 的 `_recalc_indicators`，对应 FR-IND-007 / AC-06）。
-**追溯**：FR-IND-001/002/003/004/005（五类指标持久化）、FR-IND-006（复权因子在读取期使用，见 4.3）、FR-IND-007（整体更新）、FR-IND-008（按标的查询）。
+**用途**：技术指标宽表，一行汇聚 (asset_type, code, adjust_mode, trade_date) 下全部指标。导入完成后按标的**全量重算并整体替换**（先删该标的该模式的全部行再插，`scheduler.py` 的 `_recalc_indicators`，对应 FR-IND-007 / AC-06）。
+**追溯**：FR-IND-001/002/003/004/005（五类指标持久化）、FR-IND-006（复权因子在读取期使用，见 4.3/4.7）、FR-IND-007（整体更新）、FR-IND-008（按标的查询）。
 
 | 列名 | 类型 | 可空 | 默认 | 说明 |
 |------|------|------|------|------|
 | id | INT AUTO_INCREMENT | 否 | — | 主键 |
 | asset_type | VARCHAR(8) | 否 | — | 资产类型：`stock`/`index`/`etf`（fund 不算指标），有索引 |
 | code | VARCHAR(32) | 否 | — | 标的代码（字符串，非外键，见 4.2），有索引 |
+| adjust_mode | VARCHAR(8) | 否 | — | 计算所用复权口径：`forward`/`none`（ETF=forward、指数=none）。**2026-09-22 增补**：此前无此列，指标与请求复权口径脱钩的缺陷见 4.7 |
 | trade_date | DATE | 否 | — | 交易日期，有索引 |
 | macd_dif | DECIMAL(14,6) | 是 | NULL | MACD DIF |
 | macd_dea | DECIMAL(14,6) | 是 | NULL | MACD DEA |
@@ -330,7 +333,7 @@ erDiagram
 | atr | DECIMAL(14,6) | 是 | NULL | ATR(14) |
 
 - **主键**：`id`
-- **唯一键**：`uq_indicator_asset_date (asset_type, code, trade_date)` —— 防重复写入的兜底约束（当前写入路径为整体替换，此约束保证任何路径下不出现重复行）
+- **唯一键**：`uq_indicator_asset_date (asset_type, code, adjust_mode, trade_date)` —— 防重复写入的兜底约束（当前写入路径为整体替换，此约束保证任何路径下不出现重复行）
 - **二级索引**：`asset_type`、`code`、`trade_date` 各自独立索引
 - **关联**：无外键，`(asset_type, code)` 逻辑对应元信息表
 - **外键表文件**：`backend/app/models/indicator.py`
@@ -379,7 +382,7 @@ erDiagram
 
 ### 3.14 import_errors
 
-**用途**：批量导入失败记录（断点续传）。失败标的入此表；重试端点取 `retried_at IS NULL` 的记录重跑，成功后回写 `retried_at`。
+**用途**：批量导入失败记录（断点续传）。失败标的入此表；重试端点取 `retried_at IS NULL` 的记录重跑，**成功后**回写 `retried_at`。
 **追溯**：FR-DATA-007（失败记录 + 按失败记录重试）、FR-DATA-014（导入进度查询展示完成/失败情况）。
 
 | 列名 | 类型 | 可空 | 默认 | 说明 |
@@ -390,12 +393,14 @@ erDiagram
 | source | VARCHAR(16) | 是 | NULL | 数据源：`akshare` / `guosen` 等 |
 | error_msg | VARCHAR(512) | 是 | NULL | 错误摘要（可读原因，AC-12） |
 | created_at | DATETIME | 否 | `CURRENT_TIMESTAMP` | 失败发生时间，`server_default=func.now()` |
-| retried_at | DATETIME | 是 | NULL | 重试时间；**NULL 即未重试**，兼具状态与时间戳双重语义 |
+| retried_at | DATETIME | 是 | NULL | 最近一次重试**成功**的时间；**NULL 即待重试**，兼具状态与时间戳双重语义 |
 
 - **主键**：`id`
 - **二级索引**：`asset_type`、`code`（待重试查询按这两维过滤）
 - **关联**：无外键（失败发生时目标行可能尚不存在）
 - **外键表文件**：`backend/app/models/import_log.py`
+
+**重试语义（2026-09-22 修正）**：`retried_at` 只在重试导入**成功**时回写；重试仍失败则保持 NULL（并更新 `error_msg`），记录回到待重试池。同一 `(asset_type, code)` 若已存在 `retried_at IS NULL` 的待重试记录，新失败**不再插新行**，而是更新既有行的 `error_msg`（去重，防止反复失败堆积多行）。`retried_at` 的"已处理/待处理"语义由此保持单调：非 NULL ⇒ 该标的当前数据正常。
 
 ### 3.15 invitations
 
@@ -415,7 +420,8 @@ erDiagram
 | revoked_at | DATETIME | 是 | NULL | 撤销时间；撤销操作幂等 |
 
 - **主键**：`id`
-- **唯一键/索引**：`token_hash`（UNIQUE + INDEX）；`expires_at`（索引）
+- **唯一键/索引**：`token_hash`（UNIQUE + INDEX）；`expires_at`（索引）；**`created_by` 与 `used_by` 亦各有普通索引**（RDS 实况，索引名即为 `created_by`/`used_by`，非 SQLAlchemy 默认 `ix_invitations_*` 命名）
+- **`created_by`/`used_by` 索引的来源（与 ORM 不符，如实记录）**：模型仅声明 `mapped_column(ForeignKey("users.id"))`、**未显式 `index=True`**，而 SQLAlchemy 默认**不会**为外键自动建索引；这两个索引是当初用户管理上线时**手工建立**的（`scripts/migrate_user_management.py` 或手动 DDL），**不在** `create_all` 的产物中。后果：在干净库上重建本表会缺这两个索引——按创建人/兑换人筛选邀请时退化为全表扫描（本表量级极小，暂无实际影响）。这正是 6.2 所述"无迁移体系导致多环境漂移"的具体实例；彻底修法是给这两列补 `index=True`，并对存量库删掉手建索引让 `create_all` 重建，或正式引入 Alembic。
 - **状态不落列**：展示状态由各时间列推导，优先级 已使用（`used_at`）> 已撤销（`revoked_at`）> 已过期（`expires_at`）> 待使用
 - **兑换原子性**：`UPDATE ... WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > :now` 检查影响行数，与用户 INSERT 同事务（REPEATABLE READ 下防并发双花）
 - **外键表文件**：`backend/app/models/invitation.py`
@@ -468,9 +474,11 @@ erDiagram
 
 同理，`indicator_values` 用 `(asset_type, code)` 字符串而非外键：指标重算先于元信息存在时不阻塞；指标 API 按 code 直接查、免一次 asset_id 解析 JOIN；代价是失去引用完整性——由 universe/导入流程保证 code 一致性，唯一键兜底防重。
 
-### 4.3 复权模式存储策略：存原始价 + 因子，`adjust_mode` 不落库
+### 4.3 复权模式存储策略：K 线存原始价 + 因子；指标按 `adjust_mode` 分桶落库
 
-K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust_mode`（`forward`/`backward`/`none`，默认 `forward`）只是指标计算与查询 API 的**读取期参数**（`routers/indicators.py`），不在任何表中存储。
+K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust_mode`（`forward`/`backward`/`none`，默认 `forward`）对 K 线只是**读取期参数**（`routers/indicators.py` 现场调 `adjust()`）。
+
+**指标表是例外（2026-09-22 增补）**：`indicator_values` 预计算的结果与复权口径强耦合——MACD/Boll 等直接作用于价格，因子一变全部历史指标值都变，无法"读取期现场还原"。因此指标表带 `adjust_mode` 列并入唯一键（见 3.11），同一标的可按口径分桶各存一份（当前调度器只写 ETF=forward、指数=none 两桶）。指标 API 读取时按请求 `adjust_mode` 过滤，无匹配桶时回退实时计算。
 
 原因：前复权价不是稳定数据——每次除权除息后，全部历史前复权价都会变化。若落库复权价，每次除权都得重写全表；落因子则只需在读取/计算时按 `adjust_mode` 现场还原任意模式（`indicators.py` 中 `df["adj_factor"].notna()` 时才应用 `adjust()`），一次因子更新即可支撑前复权/后复权/不复权三种视图。指数无分红除权，故无因子列；基金净值本身无需复权。
 
@@ -484,18 +492,31 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 单用户研究场景没有审计/回收站需求，引入软删除只会让所有查询多一个 `WHERE is_deleted=0` 负担。
 
-### 4.5 字符集：utf8mb4
+### 4.5 字符集：实况为 **utf8mb3**（偏离 utf8mb4 约定，待修）
 
-标的名称、分类、错误摘要均为中文，且 `note`/`error_msg` 可能混入数据源返回的特殊字符。`VARCHAR` 侧必须 utf8mb4（4 字节，完整 BMP+增补平面），避免插入生僻字或 emoji 时报 `Incorrect string value`。
+**设计意图**：标的名称、分类、错误摘要均为中文，且 `note`/`error_msg` 可能混入数据源返回的特殊字符，理论上 `VARCHAR` 侧应为 utf8mb4（4 字节，完整 BMP+增补平面），避免插入生僻字或 emoji 时报 `Incorrect string value`。
 
-现状与约定：ORM 模型**未显式指定表级 `mysql_charset`**，实际字符集继承 RDS 库默认值；因此约定——连接串统一显式带 `?charset=utf8mb4`（本文档 1.3 示例即如此），建库时库默认字符集设为 utf8mb4，使 `create_all` 产出的新表自然继承。数值列（DECIMAL/INT/DATE）不受字符集影响。
+**RDS 实况（2026-09-22 实测，见 6.3）**：16 张表**全部**为 `DEFAULT CHARSET=utf8mb3`（`utf8mb3_general_ci`），即 MySQL 的 3 字节 UTF-8，无法表示增补平面字符（多数 emoji、部分生僻字）。与意图不符的两个共同原因：
+
+1. **ORM 模型未显式声明表级 `mysql_charset`**（`backend/app/models/` 下无任何 charset 声明），新表字符集完全继承 `stockdb` 库级默认值；
+2. **`.env` 的连接串未带 `?charset=utf8mb4`**（本文档 1.3 的示例带了，但真实 `.env` 没有），库默认也不是 utf8mb4。
+
+**隐蔽点**：连接串缺 charset 时 aiomysql/PyMySQL 会按 utf8mb4 与服务器协商，因此连接层与 `create_all` 均不报错；失败只发生在**写入 4 字节字符**时，表现为 `Incorrect string value` 而非连不上库。
+
+**修复方向（两件事需同时做，仅做其一无效）**：
+1. 连接串显式补 `?charset=utf8mb4`（`backend/.env`、根目录 `.env.example`、`backend/.env.example`、docker-compose 的环境变量）；
+2. 逐表 `ALTER TABLE ... CONVERT TO CHARACTER SET utf8mb4`（存量库无法靠 `create_all` 自动变更，见 6.2 无迁移体系的风险）。
+
+在此修复前，`note`/`error_msg`/股票名称遇到特殊字符仍可能写入失败。数值列（DECIMAL/INT/DATE）不受字符集影响。
 
 ### 4.6 时区存储约定
 
 - 存量表的 `DATETIME` 列（`users.created_at`、`regime_runs.trained_at`、`import_errors.created_at/retried_at`）均为**无时区 naive 值**，由 `server_default=func.now()` 产生，即**数据库服务器时区**（RDS 实例时区，读取方须按同一时区解释）；
-- **例外——用户管理三表**（`users.role` 之外的新列：`invitations.*`、`system_settings.updated_at`）：时间列由 **Python 写入 naive UTC**（`datetime.now(UTC)` 去时区），过期比较也用 Python 侧 `now()` 作绑定参数而非 SQL `NOW()`。原因：容器时区（Asia/Shanghai）、Python（UTC）与 RDS 时区三者并存，`expires_at` 若与 SQL `NOW()` 比较会产生数小时漂移；邀请有效期判定必须时钟一致（plan 2026-09-21-001 KTD11）。展示层拿到 ISO 字符串按"原样 UTC 值"解释；
+- **例外——用户管理三表**（`users.role` 之外的新列：`invitations.*`、`system_settings.updated_at`）：时间列由 **Python 写入 naive UTC**（`datetime.now(UTC)` 去时区），过期比较也用 Python 侧 `now()` 作绑定参数而非 SQL `NOW()`。原因：容器时区（Asia/Shanghai）、Python（UTC）与 RDS 时区三者并存，`expires_at` 若与 SQL `NOW()` 比较会产生数小时漂移；邀请有效期判定必须时钟一致（plan 2026-09-21-001 KTD11，现见 docs/plans/user-lifecycle-plan.md KTD11；原文归档于 docs/plans/archive/2026-09-21-001）。展示层拿到 ISO 字符串按"原样 UTC 值"解释；
 - 所有 `trade_date` 为 `DATE`，语义是**上海时区的交易日**（A 股日历，调度器按上海时间 15:05 触发同步，FR-DATA-010；周末跳过，节假日由"数据源无数据自然跳过"兜底，不建交易日历表）；
 - 数据导入侧（pandas `Timestamp`）统一在写入前转为 `date`，杜绝 datetime 带时区混入 DATE 列。
+
+**已知技术债（2026-09-22 记录，暂不修）**：上述两套口径并存——`server_default=func.now()` 的列落在 RDS 服务器时区，Python 写入的列落在 naive UTC。`import_errors.retried_at`（Python `datetime.now()` 本地时区）与 `created_at`（DB `CURRENT_TIMESTAMP`）之间也不严格可比。短期缓解：API 层序列化时间字段时统一附加时区说明；根治需统一改为 Python 写 naive UTC 并迁移存量值，涉及存量数据换算，单独立项处理。
 
 ---
 
@@ -518,7 +539,7 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 | 四张元信息表 + instruments | ≤ 700（33 + 300 + 字典） | < 1 MB |
 | 四张日线表（仅固定池） | 33 × 2 500 ≈ 8 万 | < 20 MB |
 | 四张日线表（含全部 300 成分股） | ≈ 76 万 | 100–200 MB |
-| indicator_values | ≤ 68 万（固定池 + 成分股，fund 除外） | 100–150 MB |
+| indicator_values | ≤ 68 万 × 复权桶数（当前 1–2 桶：ETF=forward、指数=none；若未来同标的存多口径则成倍增长） | 100–300 MB |
 | regime_runs | 每次训练 +1~2 行 | 可忽略 |
 | regime_states | 每次全量重训 ≈ 2 市场 × 2 500 行 ≈ 5 000 行 | ≈ 5–10 MB/次（JSON 快照放大） |
 | import_errors | 与失败标的数同阶（数百/年） | 可忽略 |
@@ -557,7 +578,7 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 以 ORM 源码为唯一权威，逐表静态比对：
 
-1. **逐表比对**：通读 `backend/app/models/` 下全部 10 个模型文件（user / stock / kline / index / etf / fund / instrument / indicator / market_regime / import_log），将本文档 14 张表的列名、类型、可空性、默认值、唯一约束名、索引与 `mapped_column`/`UniqueConstraint` 定义逐一核对，不一致处以 ORM 为准修正；
+1. **逐表比对**：通读 `backend/app/models/` 下当时全部 10 个模型文件（user / stock / kline / index / etf / fund / instrument / indicator / market_regime / import_log），将本文档当时 14 张表的列名、类型、可空性、默认值、唯一约束名、索引与 `mapped_column`/`UniqueConstraint` 定义逐一核对，不一致处以 ORM 为准修正；
 2. **驱动核实**：`backend/.env` 的 `DATABASE_URL` scheme 为 `mysql+aiomysql://`（核对时已脱敏，凭据不入文档）；venv `aiomysql/_scm_version.py` 确认版本 0.3.2；`requirements.txt` 无 aiomysql、无 asyncmy；
 3. **写入路径核实**：`services/data/importer.py`（ODKU 批量 upsert、instruments upsert）、`services/scheduler.py`（每日同步 upsert、indicator_values 先删后插）、`services/market_regime/persist.py`（run/states 写入）逐一确认，修正旧文档"regime 表未写入"的过时表述；
 4. **迁移体系核实**：`backend/alembic/` 仅有空 `__init__.py`，仓库无 `alembic.ini`/`env.py`/`versions/`；`alembic==1.13.3` 虽在 requirements 中，但迁移体系未初始化。
@@ -570,12 +591,15 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 - `create_all` 只**创建缺失的表**，不会对已存在的表做任何变更——ORM 加列/改类型/加索引后，线上库不会自动跟上，目前依赖"每个功能自带一次性脚本"的人工纪律；
 - 命名唯一约束（`uq_*_date`）若在线上手建时遗漏，ODKU 幂等导入会退化为普通 INSERT 并产生重复数据；
+- **索引层也会漂移（2026-09-22 实测实例）**：`invitations.created_by`/`used_by` 的索引是手建的，不在 `create_all` 产物中——在干净库上重建本表会静默缺这两个索引（本表量级极小暂无影响，属低危漂移，见 3.15）；
 - 无法回溯"哪个 schema 版本对应哪次发布"，多环境（开发/RDS）间易漂移；补齐 `alembic init`（async 模板）+ autogenerate 基线仍是低成本改进项。
 
 ### 6.3 历史验证记录
 
 | 验证时间 | 数据库 | 结果 |
 |----------|--------|------|
+| 2026-09-22 | stockdb（阿里云 RDS MySQL 8.0.36） | **16 张表实况核对**：逐表 `SHOW CREATE TABLE` + `information_schema.TABLES`。列名/类型/可空性/命名唯一键/外键与 `ON DELETE CASCADE`/二级索引与本文档（进而与 ORM）**全部一致**；`users` 确有 `role`/`email`/`nickname`，`created_at` 为 `DEFAULT (now())`。**发现三处偏差并已修正本文档**：① 全部表字符集为 `utf8mb3` 而非文档声称的 utf8mb4（根因：`.env` 连接串未带 charset + 模型未声明 `mysql_charset`）；② `invitations` 存在 `created_by`/`used_by` 两个手建索引（ORM 未声明 `index=True`，非 create_all 产物）；③ 变更日志残留已撤下的 `user_identities` 幽灵条目。**未修**（需改连接串 + 存量 ALTER，见 4.5 修复方向） |
+| 核对工具 | `backend/scripts/inspect_rds_schema.py`（一次性诊断脚本，只读 `SHOW CREATE TABLE` + `information_schema`，不写数据；从 `.env` 读连接串）。可随时重跑复核 |
 | 2026-07-20 | stockdb（阿里云 RDS MySQL） | 14 张表结构与 ORM 比对一致（`DESCRIBE` + `SHOW INDEX` 逐表核对；`created_at`/`trained_at` 为 `DEFAULT_GENERATED now()`，`is_active` 映射 `tinyint(1)`） |
 | 2026-08-31 | 本文档重写 | 以 ORM 源码逐表静态核对为准（见 6.1），未直连数据库；驱动表述修正为 aiomysql 0.3.2 |
 
@@ -585,7 +609,9 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 | 日期 | 说明 |
 |------|------|
-| 2026-09-22 | 用户功能第二轮：表数 16 → 17（新增 §3.17 `user_identities` 微信身份表）；`users` 新增 `email`/`nickname` 资料列；`system_settings` 增 `wechat_login_enabled` 键（缺失=关闭）；ER 增 `users → user_identities` 外键组。见 docs/plans/2026-09-22-001。 |
-| 2026-09-21 | 用户管理功能：表数 14 → 16（新增 §3.15 `invitations`、§3.16 `system_settings`）；`users` 新增 `role` 列；ER 增 `users → invitations` 外键组、表分组新增"用户管理"；§4.6 补充用户管理表 naive UTC 时钟约定（KTD11）；§6.2 更新迁移现状（一次性脚本）。见 docs/plans/2026-09-21-001。 |
+| 2026-09-22（晚，第二轮） | **设计缺陷修复四项**：① §3.11 `indicator_values` 新增 `adjust_mode VARCHAR(8) NOT NULL` 并入唯一键（→ `uq_indicator_asset_date (asset_type, code, adjust_mode, trade_date)`），消除"K 线按请求复权、指标读缓存不区分口径"的不一致；§4.3 同步改写。② §3.14 `import_errors` 重试语义修正：`retried_at` 仅重试成功时回写、失败保持 NULL，且同 `(asset_type, code)` 待重试记录去重更新而非插新行。③ §4.6 补记双时钟（DB 服务器时区 vs naive UTC）技术债。④ 导入/训练后台任务防重入（API 层语义，详见 api-design §4.2/§4.4）。存量 RDS 由 `backend/scripts/migrate_indicator_adjust_mode.py` 幂等迁移。 |
+| 2026-09-22（晚） | **RDS 实况核对**：直连 stockdb 逐表比对 `SHOW CREATE TABLE`（MySQL 8.0.36）。列/类型/可空/唯一键/外键/索引与 ORM 全部一致；修正三处文档与实况不符：§4.5 字符集由"utf8mb4"更正为实况 utf8mb3（成因：连接串未带 charset + 模型未声明 mysql_charset）；§3.15 补录 `invitations` 两个手建外键索引（`created_by`/`used_by`，ORM 未声明 index）；§7 切除 `user_identities` 幽灵条目。见 6.3。 |
+| 2026-09-22（早） | 用户功能第二轮：`users` 新增 `email`/`nickname` 资料列（`email` UNIQUE 可空，允许多 NULL）。**注**：同批曾计划新增 `user_identities` 微信身份表与 `wechat_login_enabled` 键，但微信扫码登录已于同日整体撤下（见 api-design v2.3 与 plans/archive/2026-09-22-001），该表与键**均未落地**——正文无 §3.17，RDS 亦无 `user_identities` 表，表数维持 16。 |
+| 2026-09-21 | 用户管理功能：表数 14 → 16（新增 §3.15 `invitations`、§3.16 `system_settings`）；`users` 新增 `role` 列；ER 增 `users → invitations` 外键组、表分组新增"用户管理"；§4.6 补充用户管理表 naive UTC 时钟约定（KTD11）；§6.2 更新迁移现状（一次性脚本）。见 docs/plans/archive/2026-09-21-001。 |
 | 2026-08-31 | 全面重写（对照 ORM 源码 + requirements.md 基线）。主要修正：① 驱动 asyncmy → aiomysql 0.3.2，连接串示例改为占位符并显式 `charset=utf8mb4`；② 修正 ER 说明中指向不存在的 `assets` 表的笔误（实际外键分别指向 stocks/indices/etfs/funds.id）；③ regime_runs/regime_states 由"Schema 预留不写入"更正为已由 `persist.py` 实际写入（save_states 先删后插覆盖式）；④ 列定义表格统一为"列名/类型/可空/默认/说明"，区分数据库默认与 Python 侧默认，补齐命名唯一约束 `uq_*`；⑤ 每表新增需求追溯（25 个 FR-ID）；⑥ 新增设计决策"为什么"（ODKU 幂等、分表 vs instruments、复权存储、软删除有无、字符集、时区）；⑦ 新增容量与性能估算、无迁移体系（create_all 直建）的现状与风险。 |
 | 2026-07-20 | 初版，从 ORM 模型整理并入库验证（14 张表）。 |

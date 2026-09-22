@@ -14,17 +14,14 @@
 
 ## 功能方案（按日期倒序）
 
-每个方案含需求分析 + 技术决策 + 实现单元 + 验证标准。
+每个方案含需求分析 + 技术决策 + 实现单元 + 验证标准。已完成/已合并的历史计划见
+[plans/archive/README.md](plans/archive/README.md) 索引。
 
-| 日期 | 文档 | 主题 |
-|---|---|---|
-| 2026-07-03 | [002-feat-auth-and-vue3-frontend-plan.md](plans/2026-07-03-002-feat-auth-and-vue3-frontend-plan.md) | JWT 认证 + Vue 3 前端迁移 + Lightweight Charts |
-| 2026-07-03 | [001-feat-multi-index-regime-plan.md](plans/2026-07-03-001-feat-multi-index-regime-plan.md) | 多指数市场状态识别 |
-| 2026-06-22 | [001-feat-market-regime-ml-pipeline-plan.md](plans/2026-06-22-001-feat-market-regime-ml-pipeline-plan.md) | 市场状态 ML 管线 |
-| 2026-06-21 | [002-feat-market-regime-data-layer-plan.md](plans/2026-06-21-002-feat-market-regime-data-layer-plan.md) | 市场状态数据层 |
-| 2026-06-21 | [001-feat-market-regime-req.md](plans/2026-06-21-001-feat-market-regime-req.md) | 市场状态需求 |
-| 2026-06-09 | [001-feat-quantpilot-platform-plan.md](plans/2026-06-09-001-feat-quantpilot-platform-plan.md) | QuantPilot 平台总体方案 |
-| 2026-06-05 | [001-feat-quant-mvp-skeleton-plan.md](plans/2026-06-05-001-feat-quant-mvp-skeleton-plan.md) | 量化 MVP 骨架 |
+| 日期 | 文档 | 主题 | 状态 |
+|---|---|---|---|
+| 2026-09-22 | [002-feat-indicator-adjust-mode-and-import-guard-plan.md](plans/2026-09-22-002-feat-indicator-adjust-mode-and-import-guard-plan.md) | 设计缺陷修复四项（指标复权分桶 / 导入重试语义 / 双时钟债 / 任务防重入） | completed |
+| —（持续文档） | [user-lifecycle-plan.md](plans/user-lifecycle-plan.md) | 用户生命周期管理（角色/注册门控/邀请/账号维护，两轮合并；微信扫码登录部分已撤下，见正文撤下注记） | completed |
+| 2026-06-05 | [001-feat-quant-mvp-skeleton-plan.md](plans/archive/2026-06-05-001-feat-quant-mvp-skeleton-plan.md)（已归档） | 量化 MVP 骨架 | archived |
 
 ## 头脑风暴
 
