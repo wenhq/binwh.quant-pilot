@@ -27,18 +27,20 @@ backend/
 │   ├── config.py                # pydantic-settings Settings 单例（§5.2 全字段表）
 │   ├── database.py              # async engine / AsyncSessionLocal / Base / init_db
 │   ├── core/dependencies.py     # get_current_user（Cookie → JWT → DB 校验）
-│   ├── routers/                 # health / auth / data / indicators / market_regime（§3.1）
-│   ├── schemas/auth.py          # 仅 auth 模块有 pydantic 请求模型
-│   ├── models/                  # 10 个 ORM 模块、14 张表（见 database-design.md）
+│   ├── routers/                 # health / auth / admin / data / indicators / market_regime（§3.1）
+│   ├── schemas/                 # auth.py + admin.py（pydantic 请求模型）
+│   ├── models/                  # 13 个 ORM 模块、16 张表（见 database-design.md）
 │   └── services/
-│       ├── auth/                # config.py（Cookie 常量）+ security.py（JWT/bcrypt）（§3.2）
+│       ├── auth/                # config.py（Cookie 写出口/开关键）+ security.py（JWT/bcrypt）
+│       │                        #   + invitations.py（邀请）+ bg.py（后台任务守卫工具）（§3.2）
 │       ├── data/                # 多源取数与导入：base/registry/baostock/akshare/guosen/
 │       │                        #   normalizer/universe/importer/_py_mini_racer_stub（§3.3–3.9）
-│       ├── indicators/          # ta.py 五类指标 + adjust.py 复权（§3.10）
+│       ├── indicators/          # ta.py 五类指标 + adjust.py 复权 + recalc.py 重算（§3.10）
 │       ├── market_regime/       # ML 管线 8 个子模块（§3.11）
 │       └── scheduler.py         # 进程内每日同步调度器（§3.12 / §6）
-├── scripts/                     # run_import / run_regime / backfill_indicators / fix_etf_history（§3.13）
-├── tests/                       # 18 文件 / 131 用例 + conftest 隔离（§5.5）
+├── scripts/                     # run_import / run_regime / backfill_indicators / fix_etf_history /
+│                              #   migrate_user_management / migrate_indicator_adjust_mode（§3.14）
+├── tests/                       # 21 文件 / 202 用例 + conftest 隔离（§5.5）
 ├── pyproject.toml               # 依赖权威清单（requirements.txt 已删除，uv.lock 与其同步）
 └── Dockerfile                   # 两阶段构建（§7）
 
@@ -79,14 +81,14 @@ graph TB
     subgraph bc["backend 容器（python:3.12-slim）"]
         UV["uvicorn :8000<br/>单 worker + --proxy-headers"]
         subgraph fa["FastAPI 应用（单进程事件循环）"]
-            RT["routers/：health · auth · data · indicators · market_regime"]
+            RT["routers/：health · auth · admin · data · indicators · market_regime"]
             DEP["core/dependencies.py<br/>get_current_user"]
-            SV["services/：auth · data · indicators · market_regime · scheduler"]
+            SV["services/：auth · data · indicators · market_regime · scheduler · bg"]
             SCH["scheduler 后台 asyncio 任务"]
             IMP["importer 后台任务（信号量限速）"]
         end
     end
-    RDS[("阿里云 RDS MySQL<br/>stockdb · 14 表")]
+    RDS[("阿里云 RDS MySQL<br/>stockdb · 16 表")]
     BAO["baostock（纯 HTTP）"]
     AKS["akshare 生态：腾讯 / 新浪 / 中行牌价"]
     GSO["国信限免接口"]
@@ -160,7 +162,7 @@ lifespan:
 | Router | 前缀 | 鉴权 | 内部要点 |
 | --- | --- | --- | --- |
 | `routers/health.py` | 无 | 公开 | 返回 `{"status": "ok"}`，供容器 healthcheck 与编排探活（AC-08/AC-10） |
-| `routers/auth.py` | `/auth` | 4 公开 + 其余需登录 | Cookie 写出口下沉至 `services/auth/config.set_auth_cookie`（httponly + Lax + `secure=settings.cookie_secure`）；refresh 只滚动 access_token 不轮换 refresh_token；logout 幂等 delete_cookie；register 受注册开关/邀请门控（FR-AUTH-013/014）；change-password/profile 自助端点（FR-AUTH-021/022） |
+| `routers/auth.py` | `/auth` | 5 公开 + 其余需登录 | Cookie 写出口下沉至 `services/auth/config.set_auth_cookie`（httponly + Lax + `secure=settings.cookie_secure`）；refresh 只滚动 access_token 不轮换 refresh_token；logout 幂等 delete_cookie；register 受注册开关/邀请门控（FR-AUTH-013/014）；change-password/profile 自助端点（FR-AUTH-021/022） |
 | `routers/admin.py` | `/admin` | 路由级 `require_admin` | 用户列表/改角色/启停/删除/重置密码（组合结果最后管理员保护，删除同事务清理邀请引用）、邀请创建/列表/撤销（哈希落库、状态推导）、注册开关读写；全部端点已认证非 admin → 403（FR-AUTH-011~019） |
 | `routers/data.py` | `/data` | 路由级 | `sync_stock` 自动注册标的信息 + 逐行 `session.merge` upsert（历史路径，TD-08）；`import/batch`、`import/retry` 以 `asyncio.create_task` 后台执行并存入模块级 `_bg_tasks` dict；`import/progress` 读 importer 进程内单例 |
 | `routers/indicators.py` | `/indicators` | 路由级 | `_load_indicators`（读 indicator_values 缓存）与 `_load_klines`（读 K 线 + 现场复权）双通道；`/all` 按 trade_date 把两路数据 merge 成宽行；实时路径参数（fast/slow/period…）仅在 `source: "realtime"` 生效，db 路径回显但不生效 |
@@ -179,7 +181,18 @@ lifespan:
 
 #### 3.1.5 routers/admin.py 内部实现
 
-router 级 `dependencies=[Depends(require_admin)]` 整体守卫（FR-AUTH-011）；创建邀请的 handler 另以端点参数 `Depends(require_admin)` 取返回值作 `created_by`（FastAPI 同请求内依赖缓存，不重复查库）。
+router 级 `dependencies=[Depends(require_admin)]` 整体守卫（FR-AUTH-011）；创建邀请的 handler 另以端点参数 `Depends(get_current_user)` 取返回值作 `created_by`（FastAPI 同请求内依赖缓存，不重复查库）。
+
+| 端点 | 内部要点 |
+| --- | --- |
+| `GET /users` | 全量按 id 升序；响应含 email；不含 `hashed_password` |
+| `PATCH /users/{id}` | 404 未知 id；`AdminUserUpdateRequest{role?, is_active?}` 组合可选；**最后管理员保护按组合结果判定**（加锁读）→ 400 `系统至少需要保留一名管理员`；空 body 200 原值 |
+| `DELETE /users/{id}` | 物理删除，同事务清理：删该用户创建的邀请、兑换引用 `used_by` 置 NULL；最后管理员保护同上 |
+| `POST /users/{id}/reset-password` | 生成 `secrets.token_urlsafe(12)` 临时密码，**明文仅此响应一次**，服务端只存 bcrypt 哈希；旧密码立即失效 |
+| `POST /invitations` | `services/auth/invitations.create_invitation`：token_urlsafe(32) → SHA-256 落库（唯一索引）→ `expires_at = utcnow() + invitation_expire_days`；明文仅此一次 |
+| `GET /invitations` | id 倒序；状态推导（已使用>已撤销>已过期>待使用）；响应不含 token/token_hash |
+| `POST /invitations/{id}/revoke` | 幂等：已用/已撤销原样 200；未知 id 404 `邀请不存在` |
+| `GET/PATCH /settings` | `registration_open` 读写（单键 upsert，并发首建撞主键回退更新）；其他键由 pydantic 忽略 |
 
 | 端点 | 内部要点 |
 | --- | --- |
@@ -286,6 +299,7 @@ router 级 `dependencies=[Depends(require_admin)]` 整体守卫（FR-AUTH-011）
 - **进度**：`ImportProgress` dataclass + 模块级单例 `_progress`（进程内、不持久化，进程重启清零）；`to_dict()` 的 `recent_errors` 截取最近 20 条；`skipped` 语义 = 取到空数据但未报错。
 - **元数据 upsert**：`_upsert_stock/_upsert_index/_upsert_etf` 按 code 先查后插（查到则回填可变字段）；`_upsert_instrument` 双方言：MySQL 走 `INSERT ... ON DUPLICATE KEY UPDATE`，SQLite（测试）降级 select+update/insert；`data_source` 优先 universe 配置、缺失回填实际命中源。
 - **日线批量 upsert**：`_bulk_upsert_klines(session, table, asset_id_col, asset_id, df)` 按表实际拥有的列过滤（indices 无 adj_factor），逐行组装后一条 `mysql_insert(...).values(rows).on_duplicate_key_update(...)` 写入；更新列集合刻意排除 `(asset_id, trade_date)` 本身（幂等语义见 database-design 4.1，FR-DATA-009 / AC-03）。
+- **指标重算**：导入成功后调用 `services/indicators/recalc.py::recalc_for_code`（FR-IND-007，2026-09-22 补齐——此前仅调度器路径重算），调度器 `_run_daily_sync` 亦复用同一模块。
 - **主流程** `run_import(session_factory, universe=None, *, registry=None, concurrency=None, rate_seconds=None)`：展平任务列表 → `asyncio.Semaphore(concurrency)` → `asyncio.gather` 并发 `_import_task` → 完成置 `running=False`。`_import_task` 单标的流程：独立会话 → `_import_one`（取数 + 元数据 + 日线）→ `_upsert_instrument` → commit；异常截断到 500 字符写 `import_errors`（`retried_at` NULL）并计入 progress；**finally 中 `asyncio.sleep(rate)`**——限速发生在信号量槽位内，详见 §6.5。
 
 ```
@@ -302,7 +316,7 @@ _import_task(task):                                  # 槽位 = 信号量许可
             progress.done += 1
             await asyncio.sleep(rate_seconds)        # 槽内限速（§6.5）
 ```
-- **重试** `retry_errors`：取 `retried_at IS NULL` 记录构建任务（固定 `Semaphore(2)`），复用 `_import_task`；任务结束后**无条件**回写原记录 `retried_at`——若重试仍失败，`_import_task` 内部会新插一条 `retried_at=NULL` 的 ImportError，天然进入下一轮重试候选（断点续传语义，NFR-PERF-003 / AC-12）。
+- **重试** `retry_errors`：取 `retried_at IS NULL` 记录构建任务（固定 `Semaphore(2)`），复用 `_import_task`；**仅成功**回写原记录 `retried_at`——若重试仍失败，`_import_task` 更新既有待重试行（去重，不新插），记录保持待重试状态进入下一轮候选（断点续传语义，NFR-PERF-003 / AC-12；2026-09-22 修正）。
 - 取数统一经 `_fetch_async` → 默认 executor 线程池（同步 SDK 不阻塞事件循环）。
 
 ### 3.11 services/indicators
@@ -365,9 +379,10 @@ run_pipeline(session, market):
 | --- | --- | --- |
 | `scripts/run_import.py` | CLI 批量导入 / retry / progress | 自带 `init_db()`，前台看实时日志 |
 | `scripts/run_regime.py` | CLI 触发单市场或全部训练 | 与 API 同一 pipeline 入口 |
-| `scripts/backfill_indicators.py` | 存量 K 线指标回填（ETF forward / index none） | 与 scheduler `_recalc_indicators` 逻辑同构（代码有重复，可接受） |
+| `scripts/backfill_indicators.py` | 存量 K 线指标回填（ETF forward / index none，按资产类型自动选口径） | 重算逻辑已抽取至 `services/indicators/recalc.py` 供调度器/导入共用 |
 | `scripts/fix_etf_history.py` | 一次性修复：仅重导有完整历史的 ETF | 历史运维脚本，保留备查 |
 | `scripts/migrate_user_management.py` | 一次性迁移：create_all 建用户管理新表 + users 补 `role` 列并回填存量用户为 admin | 幂等可重复执行；部署顺序"先脚本后镜像"见 deployment.md §5.2（2026-09-21 用户管理功能） |
+| `scripts/migrate_indicator_adjust_mode.py` | 一次性迁移：`indicator_values` 补 `adjust_mode` 列 → 按 asset_type 回填口径（etf=forward / index、stock=none）→ 重建四列唯一键 | 幂等可重复执行；**生产 RDS 尚未执行**（上线最高优先待办，2026-09-22 指标分桶修复） |
 
 ## 4. 前端设计
 
@@ -453,7 +468,7 @@ export function setUser(user) / clearUser()
 2. 若 `refreshing === false`：成为"leader"，置 `refreshing = true`，`await api.post('/auth/refresh')`；失败 → `window.location.href = '/#/login'` 并 reject；`finally` 中复位 `refreshing` 并 splice 队列逐个 resolve（唤醒 follower）；
 3. follower（或 leader 走到队尾逻辑时）`await waitRefresh()` 排队，被唤醒后以原 config 重放 `api(original)`。
 
-**实现缺陷（TD-05，如实记录）**：leader 在 refresh 成功后也会落到 `await waitRefresh()`——而此时队列已被自己清空，其 resolve 只会被**下一次**刷新周期的 finally 消费；单发 401 场景下 leader 的原请求将永久挂起（无超时）。并发 401 场景下 followers 行为正确，leader 请求丢失。修复方向：leader 在 try 成功分支内直接 `return api(original)`，不经过 waitRefresh。
+**实现缺陷（TD-05）已于 2026-09-21 修复**：拦截器重写为共享 Promise 单飞，等待者 `await refreshing` 后重放原请求——原 leader 挂起缺陷不再存在（详见 §4.5 上文与 git 历史 6665ebb）。
 
 登录 400 的配合：后端登录失败返回 400 而非 401（api-design 5.2），不会误触发该拦截器的 refresh 逻辑，Login.vue 直接把 `detail` 文案 `message.error` 展示（FR-FE-001）。
 
@@ -492,7 +507,7 @@ export function setUser(user) / clearUser()
 | PrivateRoute 是"路由守卫" | 实为**组件级保护**：无全局 beforeEach，未登录渲染 403 组件而非跳转（§4.3） |
 | 待办"Dashboard console.log 清理" | 当前 Dashboard.vue 已无 console.log，待办已过时 |
 | 待办"K 线箭头改造" | 仍有效：两图表组件仍绘制涨跌箭头标记（§4.8） |
-| "401 自动 refresh" | 机制存在但 leader 分支有挂起缺陷（§4.5 / TD-05） |
+| "401 自动 refresh" | 机制存在，单飞已重写修复 leader 挂起缺陷（§4.5 / TD-05 已修复） |
 
 另：`components/AuthLayout.vue`（登录页恢复会话 + 已登录跳转）未被任何文件引用，属死代码（TD-12）；路由 `meta.public` 同为死配置。
 
@@ -535,10 +550,11 @@ flowchart TD
 | 端点组 | 鉴权声明位置 | 未登录行为 |
 | --- | --- | --- |
 | `POST /auth/login` / `register` / `refresh` / `logout` | 公开（register 行为受注册开关/邀请门控） | 可访问 |
-| `GET /auth/me` | 端点级 `Depends(get_current_user)` | 401 |
-| `/admin/**`（7 端点） | router 级 `dependencies=[Depends(require_admin)]` | 401；已登录非 admin → 403 `需要管理员权限`（角色存 DB，降级/停用即时生效，FR-AUTH-011） |
-| `/data/**`（9 端点） | router 级 `dependencies=[...]` | 401 |
-| `/indicators/**`（6 端点） | router 级 | 401 |
+| `GET /auth/me`、`POST /auth/change-password`、`GET/PATCH /auth/profile` | 端点级 `Depends(get_current_user)` | 401 |
+| `GET /auth/registration-status` | 公开（FR-AUTH-013 可见性补充） | 可访问（仅返回注册开关布尔值） |
+| `/admin/**`（9 端点） | router 级 `dependencies=[Depends(require_admin)]` | 401；已登录非 admin → 403 `需要管理员权限`（角色存 DB，降级/停用即时生效，FR-AUTH-011） |
+| `/data/**`（8 端点） | router 级 `dependencies=[...]` | 401 |
+| `/indicators/**`（4 端点） | router 级 | 401 |
 | `/market_regime/**`（4 端点） | router 级 | 401 |
 | `GET /health` | 公开 | 可访问（探活用） |
 
@@ -592,14 +608,14 @@ flowchart TD
 
 ### 5.5 测试策略与布局
 
-**180 个用例 / 19 个文件**（`backend/tests/`，`asyncio_mode = "auto"`，pyproject 配置）：
+**202 个用例 / 21 个文件**（`backend/tests/`，`asyncio_mode = "auto"`，pyproject 配置）：
 
 | 域 | 文件（用例数） | 小计 |
 | --- | --- | --- |
-| 认证 | test_auth_security(4)、test_auth_router(24)、test_admin_router(27)、test_protected_routes(6) | 61 |
+| 认证 | test_auth_security(4)、test_auth_router(27)、test_admin_router(29)、test_protected_routes(6) | 66 |
 | 模型 | test_models(16) | 16 |
-| 指标 | test_indicators(10)、test_indicators_all(1，锁定 /all 实时路径 keltner/atr 回归) | 11 |
-| 数据层 | test_sources(15)、test_baostock_source(14)、test_registry(8)、test_universe(6)、test_importer(4) | 47 |
+| 指标 | test_indicators(10)、test_indicators_all(1，锁定 /all 实时路径 keltner/atr 回归)、test_indicator_adjust_mode(7，分桶/缺省口径/迁移映射回归) | 18 |
+| 数据层 | test_sources(15)、test_baostock_source(14)、test_registry(8)、test_universe(6)、test_importer(9，含重试语义与去重回归)、test_task_reentrancy(8，409 防重入回归) | 60 |
 | 状态识别 | test_features(10)、test_evaluation(8)、test_clustering(8)、test_reduce(6)、test_classifier(6)、test_persist(5)、test_pipeline(3) | 46 |
 
 覆盖策略：纯函数（ta/features/reduce/classifier）直接单测；含 IO 层用假源/假 registry 驱动；路由经 httpx ASGI 客户端做黑盒断言（含 401 矩阵，FR-AUTH-007 / AC-02）。前端无自动化测试（TD-11）。
@@ -612,7 +628,7 @@ flowchart TD
 - `test_auth_router.py`：登录 400 文案、register 查重、refresh 不轮换、logout 后 Cookie 清除、Cookie 属性（httponly/samesite）断言；
 - `test_protected_routes.py`：data/indicators/market_regime 三 router 未登录一律 401、登录后 200（AC-02 的自动化形态）；
 - `test_indicators_all.py`：`/all` 实时路径包含 keltner/atr 字段（防止历史 NameError 缺陷回归的锁定用例）；
-- `test_importer.py`：单标的失败写 `import_errors` 且 progress 计数正确、retry 后回写 `retried_at`；
+- `test_importer.py`：单标的失败写 `import_errors` 且 progress 计数正确、retry 仅成功回写 `retried_at`（失败保持 NULL 且待重试行去重更新）；
 - `test_pipeline.py`：缺数据 → `success=False` 不抛异常、A/HK 两市场相互独立；
 - `test_persist.py`：save_states 先删后插的幂等性、numpy 类型 JSON 可序列化；
 - `test_evaluation.py`：HISTORICAL_EPISODES 锚点覆盖率计算、sector_attribution 数值口径。
@@ -789,7 +805,7 @@ stateDiagram-v2
 ## 9. 已知技术债与改进方向
 
 **TD-01 无 alembic 迁移体系（影响：高 / 优先级：高）**
-schema 由 `init_db()` 的 `create_all` 直建，只建缺失表、不改既有表；ORM 加列/改类型后线上库不会跟随，需手工 ALTER；手建表漏掉 `uq_*_date` 唯一键会令 ODKU 幂等静默失效（KDD-12 的风险面）。alembic 1.13.3 已在 requirements 中但仅剩空 `backend/alembic/` 目录。建议：初始化 alembic + autogenerate 基线，纳入发布流程（database-design 6.2 同步记录）。**处置注记（2026-09-21）**：用户管理功能以过渡方式绕开——`scripts/migrate_user_management.py` 一次性幂等脚本补 `users.role` 并回填 admin（部署顺序"先脚本后镜像"见 deployment.md §5.2）；"每功能自带一次性脚本"只是止血，alembic 正式化仍是本债的完整解。
+schema 由 `init_db()` 的 `create_all` 直建，只建缺失表、不改既有表；ORM 加列/改类型后线上库不会跟随，需手工 ALTER；手建表漏掉 `uq_*_date` 唯一键会令 ODKU 幂等静默失效（KDD-12 的风险面）。alembic 未在 `backend/pyproject.toml` 依赖中（requirements.txt 已删除），且仅剩空 `backend/alembic/` 目录。建议：初始化 alembic + autogenerate 基线，纳入发布流程（database-design 6.2 同步记录）。**处置注记（2026-09-21）**：用户管理功能以过渡方式绕开——`scripts/migrate_user_management.py` 一次性幂等脚本补 `users.role` 并回填 admin（部署顺序"先脚本后镜像"见 deployment.md §5.2）；"每功能自带一次性脚本"只是止血，alembic 正式化仍是本债的完整解。
 
 **TD-02 token claims 无 `typ`，access/refresh 校验层面可互换（影响：中 / 优先级：中）**
 两类 token 同为 `{"sub","exp"}` + 同密钥 HS256：refresh token 能通过 `get_current_user`，access token 也能通过 `/auth/refresh`。15 分钟/7 天生命周期差下风险可控。建议：claims 加 `"typ": "access"/"refresh"`，decode 侧断言；与 KDD-03 的撤销列表议题一并规划。
@@ -797,7 +813,7 @@ schema 由 `init_db()` 的 `create_all` 直建，只建缺失表、不改既有�
 **TD-03 登录失败返回 400 而非 401（影响：低 / 优先级：低，建议保留现状）**
 语义上 401 更准确，但现状 400 恰好不会触发前端 401 拦截器对登录请求发起无意义 refresh，且登录页直接展示 `detail` 文案（api-design 5.2 有完整论证）。若未来改 401，必须同步在拦截器排除 `/auth/login`。
 
-**TD-04 后台任务无取消/状态端点（影响：中 / 优先级：中）**
+**TD-04 后台任务无取消/状态端点（影响：中 / 优先级：中）——重入半边已于 2026-09-22 修复（409 守卫）**
 `_bg_tasks` 只存引用：导入/训练不可取消，无统一任务状态查询；重复触发训练会产生并行任务，以最后完成者落库，可能用旧窗口覆盖新结果。建议：为 train/import 增加"运行中拒绝重复触发"守卫（查 `prog.running` / task.done()），中期引入统一任务注册表（id、状态、可取消）。
 
 **TD-05 前端 401 单飞 leader 请求挂起（影响：高 / 优先级：高）**
@@ -837,6 +853,7 @@ package.json 无 test/lint 脚本，NFR-MAINT-002"前端最低限度验收清单
 
 | 日期 | 说明 |
 | --- | --- |
+| 2026-09-22（晚） | 设计缺陷修复四项（plan 2026-09-22-002）+ 文档-代码审计同步：指标 `adjust_mode` 分桶（§3.11 修正"不落库"旧述）、导入重试语义修正（§3.10）、后台任务 409 防重入（§6.6 修正"会并行"旧述）、前端 401 单飞重写（TD-05 修复标注）；§5.5 测试计数 180→202（21 文件）；WECHAT 相关行随功能移除。见 docs/plans/2026-09-22-002。 |
 | 2026-09-22 | 用户功能第二轮：§3.1 增 wechat router 行并更新 auth/admin 行、§3.2 增 wechat 服务、§4 增 ProfileView/WechatResultView 与登录微信入口、§5.1 矩阵增 `/auth/wechat/**` 行、§5.2 增微信凭据三项、§5.5 测试计数 165→193（20 文件）。**同日撤下微信扫码登录**：移除 wechat router/服务与前端入口，`user_identities` 表经迁移脚本清除，测试计数 193→180（19 文件）。见 docs/plans/archive/2026-09-22-001。 |
 | 2026-09-21 | 用户管理功能：§3.1 路由表新增 admin router 与 require_admin、§3.1.1 register/login/me 行为更新、新增 §3.1.5 admin 内部实现、§3.2 增 invitations 服务、§3.14 增迁移脚本；§4 前端增 AdminView/管理菜单/api.admin.ts、Register 邀请参数；§5.1 鉴权矩阵增 `/admin/**` 行、§5.2 增 `INVITATION_EXPIRE_DAYS`、§5.5 测试计数 131→165（19 文件）；§9 TD-01 增处置注记。见 docs/plans/archive/2026-09-21-001。 |
 | 2026-08-31 | 初版：基于代码现状逆向撰写，覆盖后端 5 域 24 子模块 + 前端全部视图/api 模块；含 4 张 mermaid 图（系统组件图、认证安全链路图、每日同步时序图、熔断状态机）、12 条 KDD、12 条技术债。**吸收并取代 `docs/frontend-design.md`**（该文件同日删除），并纠正其两处错误（不存在的 views/Home.vue、PrivateRoute 误述为路由守卫）。 |

@@ -65,7 +65,7 @@ DATABASE_URL=mysql+aiomysql://user:password@your-rds-host.mysql.rds.aliyuncs.com
 
 ### 1.5 与需求文档的追溯关系
 
-每张表在"表结构明细"中标注追溯的需求 ID，取自 `docs/requirements.md` 的 FR-DATA-xxx / FR-IND-xxx / FR-REGIME-xxx / FR-AUTH-xxx，只列与该表结构直接相关的条目（宁少勿滥）。共追溯 25 个不同的 FR-ID。
+每张表在"表结构明细"中标注追溯的需求 ID，取自 `docs/requirements.md` 的 FR-DATA-xxx / FR-IND-xxx / FR-REGIME-xxx / FR-AUTH-xxx，只列与该表结构直接相关的条目（宁少勿滥）。共追溯 27 个不同的 FR-ID。
 
 ---
 
@@ -484,7 +484,7 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 ### 4.4 软删除：无
 
-全部 14 张表均无 `is_deleted`/`deleted_at` 之类软删除列，删除均为物理删除：
+全部 16 张表均无 `is_deleted`/`deleted_at` 之类软删除列，删除均为物理删除：
 
 - 行情/指标数据可从数据源随时重灌，删除不损失不可再生信息；
 - 元信息与日线、run 与 states 均为 CASCADE 级联删除，父子同删不留孤儿；

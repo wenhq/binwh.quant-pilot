@@ -57,12 +57,14 @@ memory/           # Agent 本地记忆（不入 git）
 
 - `scripts/run_import.py` — 批量导入
 - `scripts/run_regime.py` — 触发状态训练
-- `scripts/backfill_indicators.py` — 回填 indicator_values
+- `scripts/backfill_indicators.py` — 回填 indicator_values（按资产类型口径）
 - `scripts/fix_etf_history.py` — 重新导入 ETF 历史
+- `scripts/migrate_user_management.py` — 一次性迁移（users.role + 用户管理新表）
+- `scripts/migrate_indicator_adjust_mode.py` — 一次性迁移（indicator_values 补 adjust_mode 列 + 重建唯一键）
 
 ## 测试
 
-19 个 pytest 文件 180 用例，覆盖 auth（含路由保护矩阵、用户管理/邀请/注册开关）、数据源、importer、registry、universe、指标（含 /all 实时路径回归）、市场状态（features/reduce/clustering/classifier/evaluation/persist/pipeline）、models。异步模式用 `pytest-asyncio`；conftest 强制内存 SQLite，测试不触生产 RDS。
+21 个 pytest 文件 202 用例，覆盖 auth（含路由保护矩阵、用户管理/邀请/注册开关）、数据源（含导入重试语义与去重）、指标（分桶/缺省口径/迁移映射回归）、registry、universe、市场状态（features/reduce/clustering/classifier/evaluation/persist/pipeline）、models。异步模式用 `pytest-asyncio`；conftest 强制内存 SQLite，测试不触生产 RDS。
 
 ## 本地记忆（不入 git）
 
