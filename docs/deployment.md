@@ -139,7 +139,8 @@ cp .env.example .env
 | 数据库 | `DATABASE_URL` | 本地开发指向同一套库（联调时即 RDS） |
 | 监听 | `HOST` / `PORT` | `0.0.0.0` / `8000` |
 | 认证 | `JWT_ALGORITHM` / `ACCESS_TOKEN_EXPIRE_MINUTES` / `REFRESH_TOKEN_EXPIRE_DAYS` | `HS256` / 15 分钟 / 7 天 |
-| 注册与邀请 | `INVITATION_EXPIRE_DAYS` | 7（邀请链接有效期天数；注册开关存数据库 `system_settings` 表，管理页切换，不走环境变量） |
+| 注册与邀请 | `INVITATION_EXPIRE_DAYS` | 7（邀请链接有效期天数；注册/微信开关存数据库 `system_settings` 表，管理页切换，不走环境变量） |
+| 微信扫码登录 | `WECHAT_OPEN_APP_ID` / `WECHAT_OPEN_SECRET` / `WECHAT_CALLBACK_BASE_URL` | 空（三者齐备且管理页开启"微信扫码登录"后功能才可用；回调域主机须与开放平台配置一致。**上线前置**：开放平台认证主体（个人不可，个体工商户/企业 + 300 元）、ICP 备案域名与 HTTPS；开发联调用公众号测试号，其 openid 与生产不互通，正式切换需重新绑定） |
 | 安全 | `COOKIE_SECURE` / `CORS_ORIGINS` | http 开发为 `false` / `http://localhost:5173` |
 | 数据源 | `GS_API_KEY` / `GS_API_BASE` | 国信限免接口 |
 | 导入限流 | `IMPORT_RATE_SECONDS` / `IMPORT_CONCURRENCY` / `IMPORT_CIRCUIT_THRESHOLD` / `IMPORT_CIRCUIT_COOLDOWN` | 2 秒 / 2 并发 / 连败 5 次熔断 / 冷却 300 秒（防 akshare/国信封 IP，FR-DATA-008） |
@@ -385,5 +386,6 @@ ssh -L 8080:127.0.0.1:80 <用户名>@<服务器IP>
 
 | 日期 | 版本 | 变更说明 |
 | --- | --- | --- |
+| 2026-09-22 | v1.2 | 用户功能第二轮：§4.2 新增微信凭据三项与上线前置说明（认证主体/备案/HTTPS/测试号联调）；§5.2 迁移脚本扩展（幂等补 users.email/nickname 列 + 建 user_identities 表），升级步骤不变（先脚本后镜像）。见 docs/plans/2026-09-22-001。 |
 | 2026-09-21 | v1.1 | 用户管理功能：§4.2 新增 `INVITATION_EXPIRE_DAYS`（注册开关存 DB 不走环境变量）；§5.2 重写为"初始化与升级"——存量部署必须先执行 `scripts/migrate_user_management.py` 再换镜像（users.role 缺列会导致全站不可用），全新库首个注册用户自动成为 admin。见 docs/plans/2026-09-21-001。 |
 | 2026-08-31 | v1.0 | 初版：基于 docker compose 部署配置（backend/frontend 双容器 + RDS + 可选 local-db profile）现状撰写；明确 schema 由启动时 `create_all` 自动建立、alembic 不可用的事实，记录部署层已知限制 L-1 ~ L-8。 |

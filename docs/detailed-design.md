@@ -160,8 +160,9 @@ lifespan:
 | Router | 前缀 | 鉴权 | 内部要点 |
 | --- | --- | --- | --- |
 | `routers/health.py` | 无 | 公开 | 返回 `{"status": "ok"}`，供容器 healthcheck 与编排探活（AC-08/AC-10） |
-| `routers/auth.py` | `/auth` | 4 公开 + `/me` 需登录 | `_set_cookie` 统一写 Cookie（HttpOnly + SameSite=Lax + `secure=settings.cookie_secure`）；refresh 只滚动 access_token 不轮换 refresh_token；logout 幂等 delete_cookie；register 受注册开关/邀请门控（FR-AUTH-013/014） |
-| `routers/admin.py` | `/admin` | 路由级 `require_admin` | 用户列表/改角色/启停（组合结果最后管理员保护）、邀请创建/列表/撤销（哈希落库、状态推导）、注册开关读写；全部端点已认证非 admin → 403（FR-AUTH-011~018） |
+| `routers/auth.py` | `/auth` | 4 公开 + 其余需登录 | Cookie 写出口下沉至 `services/auth/config.set_auth_cookie`（httponly + Lax + `secure=settings.cookie_secure`）；refresh 只滚动 access_token 不轮换 refresh_token；logout 幂等 delete_cookie；register 受注册开关/邀请门控（FR-AUTH-013/014）；change-password/profile 自助端点（FR-AUTH-021/022） |
+| `routers/wechat.py` | `/auth/wechat` | login-url/callback 公开 + unbind/bind-status 需登录 | 微信扫码登录：state 存 httpOnly Lax Cookie（TTL 10min，值编码 login|bind 意图）防 CSRF；callback 为微信顶层重定向落点，302 回前端 hash 结果页；身份落 `user_identities`，首登建号遵循注册开关（FR-AUTH-023） |
+| `routers/admin.py` | `/admin` | 路由级 `require_admin` | 用户列表/改角色/启停/删除/重置密码（组合结果最后管理员保护，删除同事务清理邀请与身份引用）、邀请创建/列表/撤销（哈希落库、状态推导）、注册与微信开关读写；全部端点已认证非 admin → 403（FR-AUTH-011~020） |
 | `routers/data.py` | `/data` | 路由级 | `sync_stock` 自动注册标的信息 + 逐行 `session.merge` upsert（历史路径，TD-08）；`import/batch`、`import/retry` 以 `asyncio.create_task` 后台执行并存入模块级 `_bg_tasks` dict；`import/progress` 读 importer 进程内单例 |
 | `routers/indicators.py` | `/indicators` | 路由级 | `_load_indicators`（读 indicator_values 缓存）与 `_load_klines`（读 K 线 + 现场复权）双通道；`/all` 按 trade_date 把两路数据 merge 成宽行；实时路径参数（fast/slow/period…）仅在 `source: "realtime"` 生效，db 路径回显但不生效 |
 | `routers/market_regime.py` | `/market_regime` | 路由级 | `train/{market}` 校验 `market in ("A","HK")` 否则 400；pipeline import 全部延迟在 handler/任务函数内执行（可选加载）；`states/{market}` 取 `trained_at desc limit 1` 的最新 run 再取其状态序列 |
@@ -225,6 +226,10 @@ router 级 `dependencies=[Depends(require_admin)]` 整体守卫（FR-AUTH-011）
   - `generate_token()`（`secrets.token_urlsafe(32)`，256 bit 熵）/ `hash_token()`（SHA-256 hex；高熵 token 不需加盐，也不用 bcrypt——慢哈希是为低熵秘密设计的）；
   - `create_invitation` / `list_invitations` / `invitation_status`（状态推导：已使用 > 已撤销 > 已过期 > 待使用）/ `revoke_invitation`（幂等）；
   - `redeem_invitation(session, token, user_id)`：条件 `UPDATE ... WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > :now`（now 为 Python 绑定参数，KDD 见 4.6 时区约定）检查 rowcount==1，防 REPEATABLE READ 下并发双花；须与用户 INSERT 同事务调用。
+- `wechat.py`（微信扫码登录，FR-AUTH-023）：
+  - `is_configured()`（凭据三项齐备）/ `new_state()` + `pack_state_cookie/unpack_state_cookie`（state|intent 编码，httpOnly Lax Cookie TTL 600s）/ `build_login_url()`（qrconnect，redirect_uri urlEncode）；
+  - `exchange_code` / `fetch_userinfo`：调微信 `sns/oauth2/access_token` 与 `sns/userinfo`，`_http()` 工厂便于测试注入 MockTransport；失败抛 `WechatError(errcode)`，微信 token 不落日志；
+  - `find_identity` / `create_wechat_user`：按 `(provider, openid)` 查身份；首登建号 `wx_<openid[:12]>`（撞名追加随机后缀）+ 随机不可登录密码哈希 + 身份行，同事务。
 
 ### 3.3 services/data/base —— 数据源契约
 
@@ -403,7 +408,9 @@ App.vue (ConfigProvider zhCN)
             ├── views/Dashboard.vue      # /        市场状态仪表盘
             ├── views/EtfView.vue        # /etf     ETF 列表 + 展开 K 线
             ├── views/IndicatorView.vue  # /indicators  指标图表
-            └── views/AdminView.vue      # /admin   用户管理（组件内二次守卫，仅 admin）
+            ├── views/AdminView.vue      # /admin   用户管理（组件内二次守卫，仅 admin）
+            └── views/ProfileView.vue    # /profile 个人设置（资料/改密/微信绑定）
+    （公开）views/WechatResultView.vue  # /wechat-result 微信扫码回调结果页
 ```
 
 | Hash 路径 | name | 组件 | 保护方式 |
@@ -472,6 +479,7 @@ export function setUser(user) / clearUser()
 ### 4.7 views
 
 - **Login.vue / Register.vue**：受控表单 + 前置非空校验；Register 多一步两次密码一致性校验，并读取 `route.query.invite` 随注册提交（有值时展示"邀请注册"提示条，FR-AUTH-013）；成功分别跳 `/#/login`（注册）与 `/#/`（login 内不 setUser——由 PrivateRoute 的 restoreSession 兜底拉取）；失败展示后端 `response.data.detail`。
+- **ProfileView.vue / WechatResultView.vue**（FR-AUTH-020~023）：ProfileView 三标签页——基本资料（email/nickname 保存后 `refreshSelf()` 同步 Header 展示）、修改密码（原密码+两次新密码）、微信绑定（`bind-status` 展示 + 绑定跳 `login-url?intent=bind` 授权页 + 解绑确认）。WechatResultView 为公开路由，按回调 `status=ok/created/closed/conflict/error` 渲染结果，ok/created 1.2s 后自动进入系统。
 - **AdminView.vue**（FR-AUTH-017）：组件级二次守卫——`authState.user?.role !== 'admin'` 渲染 `a-result 403`（服务端 `require_admin` 才是权威，此处仅 UX）；三标签页：用户管理（a-table `#bodyCell` 内联角色 `a-select` 与启停 `a-switch`，乐观更新失败重拉回滚；**对自己一行的操作先 `Modal.confirm`，成功后调 `getMe()`+`setUser()` 刷新本地角色**，自我降级后菜单即时消失）；邀请管理（创建弹窗 → 一次性完整链接弹窗 `${origin}/#/register?invite=<token>` + 复制按钮，`navigator.clipboard` 不可用时回退 `execCommand`；状态 `a-tag` 按推导值着色；撤销带确认）；注册设置（开关直读直写 settings）。
 - **Dashboard.vue**（FR-FE-002/003）：`activeMarket`（A/HK）切换；`Promise.all` 并行拉状态序列与主指数 K 线（A→`000001` 上证综指，HK→`HSI`），各自 `catch(() => null)` 容错（无训练记录时显示 Empty 提示"需先训练"）；摘要卡片四项（当前状态 Tag / 状态概率 / 训练时间 / 算法）；**bands computed** 是着色核心——把状态序列按 `state_label` 连续段折叠成 `{from, to, state}` 区间，且仅保留与 K 线日期有交集的段，另算 `bandsCoverage` 覆盖率 Tag（0 时提示"状态与 K 线日期未重叠"）。注意 `stateLabelMap` 只映射 0/1，K=3 时 label=2 显示为"状态2"且无色（TD-10 的前端侧表现）。
 - **EtfView.vue**（FR-FE-004）：a-table（代码/名称/跟踪标的/最新收盘/涨跌幅，pageSize 20）；行展开懒加载——`onExpand` 时 `getEtfKlines(code)` 并缓存进 `expandedKlines` Map，展开行内渲染 `KlineChart`（无状态着色 bands）；加载失败回滚展开态。类型瑕疵：`Set<number>`/`Map<number, ...>` 实际以 string code 为键（TD-12）。
@@ -535,6 +543,7 @@ flowchart TD
 | `POST /auth/login` / `register` / `refresh` / `logout` | 公开（register 行为受注册开关/邀请门控） | 可访问 |
 | `GET /auth/me` | 端点级 `Depends(get_current_user)` | 401 |
 | `/admin/**`（7 端点） | router 级 `dependencies=[Depends(require_admin)]` | 401；已登录非 admin → 403 `需要管理员权限`（角色存 DB，降级/停用即时生效，FR-AUTH-011） |
+| `/auth/wechat/**`（4 端点） | login-url/callback 公开（callback 凭 state Cookie + 一次性 code）；unbind/bind-status 需登录 | 微信流程见 api-design 4.2.8 |
 | `/data/**`（9 端点） | router 级 `dependencies=[...]` | 401 |
 | `/indicators/**`（6 端点） | router 级 | 401 |
 | `/market_regime/**`（4 端点） | router 级 | 401 |
@@ -552,7 +561,9 @@ flowchart TD
 | `JWT_ALGORITHM` | jwt_algorithm | `HS256` | 同上 |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | access_token_expire_minutes | `15` | access token exp + Cookie Max-Age（NFR-SEC-005） |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | refresh_token_expire_days | `7` | refresh token exp + Cookie Max-Age |
-| `INVITATION_EXPIRE_DAYS` | invitation_expire_days | `7` | 邀请链接有效期天数（FR-AUTH-014；注册开关存 DB `system_settings` 表，不走环境变量） |
+| `INVITATION_EXPIRE_DAYS` | invitation_expire_days | `7` | 邀请链接有效期天数（FR-AUTH-014；注册/微信开关存 DB `system_settings` 表，不走环境变量） |
+| `WECHAT_OPEN_APP_ID` / `WECHAT_OPEN_SECRET` | wechat_open_app_id / secret | `""` | 微信开放平台网站应用凭据；任一缺失则微信登录不可用（FR-AUTH-023） |
+| `WECHAT_CALLBACK_BASE_URL` | wechat_callback_base_url | `""` | 回调与 302 回前端的站点基址（源站），须与开放平台"授权回调域"主机一致 |
 | `COOKIE_SECURE` | cookie_secure | `False` | `_set_cookie` 的 secure（FR-AUTH-008；https 时置 true） |
 | `CORS_ORIGINS` | cors_origins | `http://localhost:5173` | `cors_origin_list` property（逗号分隔）→ CORSMiddleware |
 | `GS_API_KEY` | gs_api_key | `None` | guosen_client（缺失时该源直接 `GuosenError`） |
@@ -590,12 +601,12 @@ flowchart TD
 
 ### 5.5 测试策略与布局
 
-**165 个用例 / 19 个文件**（`backend/tests/`，`asyncio_mode = "auto"`，pyproject 配置）：
+**193 个用例 / 20 个文件**（`backend/tests/`，`asyncio_mode = "auto"`，pyproject 配置）：
 
 | 域 | 文件（用例数） | 小计 |
 | --- | --- | --- |
-| 认证 | test_auth_security(4)、test_auth_router(18)、test_admin_router(21)、test_protected_routes(6) | 49 |
-| 模型 | test_models(12) | 12 |
+| 认证 | test_auth_security(4)、test_auth_router(24)、test_admin_router(28)、test_wechat(10)、test_protected_routes(6) | 72 |
+| 模型 | test_models(16) | 16 |
 | 指标 | test_indicators(10)、test_indicators_all(1，锁定 /all 实时路径 keltner/atr 回归) | 11 |
 | 数据层 | test_sources(15)、test_baostock_source(14)、test_registry(8)、test_universe(6)、test_importer(4) | 47 |
 | 状态识别 | test_features(10)、test_evaluation(8)、test_clustering(8)、test_reduce(6)、test_classifier(6)、test_persist(5)、test_pipeline(3) | 46 |
@@ -835,5 +846,6 @@ package.json 无 test/lint 脚本，NFR-MAINT-002"前端最低限度验收清单
 
 | 日期 | 说明 |
 | --- | --- |
+| 2026-09-22 | 用户功能第二轮：§3.1 增 wechat router 行并更新 auth/admin 行、§3.2 增 wechat 服务、§4 增 ProfileView/WechatResultView 与登录微信入口、§5.1 矩阵增 `/auth/wechat/**` 行、§5.2 增微信凭据三项、§5.5 测试计数 165→193（20 文件）。见 docs/plans/2026-09-22-001。 |
 | 2026-09-21 | 用户管理功能：§3.1 路由表新增 admin router 与 require_admin、§3.1.1 register/login/me 行为更新、新增 §3.1.5 admin 内部实现、§3.2 增 invitations 服务、§3.14 增迁移脚本；§4 前端增 AdminView/管理菜单/api.admin.ts、Register 邀请参数；§5.1 鉴权矩阵增 `/admin/**` 行、§5.2 增 `INVITATION_EXPIRE_DAYS`、§5.5 测试计数 131→165（19 文件）；§9 TD-01 增处置注记。见 docs/plans/2026-09-21-001。 |
 | 2026-08-31 | 初版：基于代码现状逆向撰写，覆盖后端 5 域 24 子模块 + 前端全部视图/api 模块；含 4 张 mermaid 图（系统组件图、认证安全链路图、每日同步时序图、熔断状态机）、12 条 KDD、12 条技术债。**吸收并取代 `docs/frontend-design.md`**（该文件同日删除），并纠正其两处错误（不存在的 views/Home.vue、PrivateRoute 误述为路由守卫）。 |
