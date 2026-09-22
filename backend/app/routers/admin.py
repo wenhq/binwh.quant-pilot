@@ -33,6 +33,7 @@ async def list_users():
                     "role": u.role,
                     "is_active": u.is_active,
                     "created_at": u.created_at.isoformat(),
+                    "email": u.email,
                 }
                 for u in users
             ]

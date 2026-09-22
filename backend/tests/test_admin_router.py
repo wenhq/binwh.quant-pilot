@@ -108,7 +108,7 @@ async def test_admin_users_list_fields(client):
     rows = {u["username"]: u for u in resp.json()["users"]}
     assert set(rows) == {USERNAME, "plainuser"}
     row = rows["plainuser"]
-    assert set(row) == {"id", "username", "role", "is_active", "created_at"}
+    assert set(row) == {"id", "username", "role", "is_active", "created_at", "email"}
     assert row["role"] == "user" and row["is_active"] is True
     assert rows[USERNAME]["role"] == "admin"
     assert all("hashed_password" not in u for u in rows.values())
@@ -445,3 +445,18 @@ async def test_deleted_user_jwt_rejected(client):
         assert (await jar.get("/api/auth/me")).status_code == 401
     finally:
         await jar.aclose()
+
+
+async def test_admin_users_list_includes_email(client):
+    """R13: 用户列表返回 email(空为用户未设置,非 null 缺失该键)."""
+    await _make_admin(client)
+    plain = await _seed_user("plainuser", "plainpass")
+    async with AsyncSessionLocal() as session:
+        user = await session.get(User, plain.id)
+        user.email = "plain@example.com"
+        await session.commit()
+
+    resp = await client.get("/api/admin/users")
+    rows = {u["username"]: u for u in resp.json()["users"]}
+    assert rows["plainuser"]["email"] == "plain@example.com"
+    assert rows[USERNAME]["email"] is None  # 未设置时为 null

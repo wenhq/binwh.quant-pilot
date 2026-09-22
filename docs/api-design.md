@@ -739,7 +739,7 @@ K 线 + 全部指标一次返回（前端图表渲染主接口）。指标值含
 - **成功响应** `200`（按 id 升序；不含密码哈希）：
 
 ```json
-{ "users": [ { "id": 1, "username": "owner", "role": "admin", "is_active": true, "created_at": "2026-09-21T12:00:00" } ] }
+{ "users": [ { "id": 1, "username": "owner", "role": "admin", "is_active": true, "created_at": "2026-09-21T12:00:00", "email": null } ] }
 ```
 
 #### 4.6.2 PATCH /api/admin/users/{user_id}
