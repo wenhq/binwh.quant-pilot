@@ -30,6 +30,7 @@ from app.models.instrument import Instrument
 from app.models.stock import Stock, StockDailyKline
 from app.services.data.registry import DataSourceRegistry, default_registry
 from app.services.data.universe import Universe, build_universe
+from app.services.indicators.recalc import recalc_for_code
 
 logger = logging.getLogger(__name__)
 
@@ -331,12 +332,22 @@ async def _import_task(session_factory, registry: DataSourceRegistry, task: dict
             )
             await _upsert_instrument(session, task, source)
             await session.commit()
-        prog.done += 1
-        prog.last_code = code
-        prog.last_source = source
         if n > 0:
+            # FR-IND-007: 导入成功后重算该标的指标,同步刷新 indicator_values 缓存桶。
+            # 重算失败不影响导入结果(K 线已落库,缓存下次调度器运行兜底),记 error 日志。
+            try:
+                async with session_factory() as session:
+                    written = await recalc_for_code(session, asset_type, code)
+                    if written:
+                        logger.info("recalc indicators %s %s: %d rows", asset_type, code, written)
+            except Exception as recalc_err:
+                logger.error("recalc indicators failed %s %s: %s", asset_type, code, recalc_err)
+            prog.done += 1
+            prog.last_code = code
+            prog.last_source = source
             prog.succeeded += 1
             return True
+        prog.done += 1
         prog.skipped += 1  # 取到空 df (可能源端无该标的), 不算失败
         return False
     except Exception as e:

@@ -11,7 +11,7 @@ bulk upsert 的幂等性在真实 MySQL 上验证 (运行时), 单测覆盖元�
 from __future__ import annotations
 
 import asyncio
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 import pytest
@@ -304,3 +304,81 @@ async def test_retry_path_failure_updates_original_row(sqlite_db, monkeypatch):
     assert len(rows) == 1
     assert "still down" in rows[0].error_msg
     assert rows[0].retried_at is None  # 失败不回写 retried_at
+
+
+# ---- FR-IND-007: 导入成功后重算指标 ----
+
+
+async def test_import_success_triggers_indicator_recalc(sqlite_db, monkeypatch):
+    """Happy: 导入成功(有新行) → recalc_for_code 被调用,指标桶写入."""
+    from datetime import date as d
+
+    from app.models.indicator import IndicatorValue
+    from app.models.stock import Stock, StockDailyKline
+
+    factory = _make_session_factory(sqlite_db)
+    reset_progress()
+
+    # 预置 stock 实体 + 40 根 K 线(暖机期后尾段指标非空)
+    async with factory() as s:
+        stock = Stock(code="600519", name="贵州茅台", market="A")
+        s.add(stock)
+        await s.flush()
+        for i in range(40):
+            s.add(StockDailyKline(
+                stock_id=stock.id,
+                trade_date=d(2026, 1, 5) + timedelta(days=i),
+                open=1500.0 + i, high=1510.0 + i, low=1490.0 + i,
+                close=1505.0 + i, volume=100_000 + 100 * i, amount=None,
+                adj_factor=None,
+            ))
+        await s.commit()
+
+    registry = _FakeRegistry(results={"600519": FetchResult(df=_kline_df(), source="akshare")})
+    import app.services.data.importer as imp
+    async def fake_import_one(session, reg, asset_type, code, **kw):
+        df = registry.results[code].df
+        return ("akshare", len(df))
+
+    monkeypatch.setattr(imp, "_import_one", fake_import_one)
+    recalc_calls = []
+    async def fake_recalc_for_code(session, asset_type, code, adjust_mode=None):
+        recalc_calls.append((asset_type, code, adjust_mode))
+        # 真实 recalc 需要指标计算管线;此处只断言接线,写入由
+        # tests/test_indicator_adjust_mode.py 的 recalc_for_code 集成测试覆盖
+        return 5
+
+    monkeypatch.setattr(imp, "recalc_for_code", fake_recalc_for_code)
+    monkeypatch.setattr(imp.asyncio, "sleep", lambda *a, **kw: asyncio.sleep(0))
+
+    ok = await _import_task(factory, registry, {"asset_type": "stock", "code": "600519"}, 0.0)
+    assert ok is True
+    assert recalc_calls == [("stock", "600519", None)]  # 缺省口径按资产类型解析
+
+
+async def test_import_empty_or_failure_skips_recalc(sqlite_db, monkeypatch):
+    """Edge: 空数据/失败路径不触发重算."""
+    factory = _make_session_factory(sqlite_db)
+    reset_progress()
+    registry = _FakeRegistry(
+        results={"000001": FetchResult(df=pd.DataFrame(), source="")},
+        errors={"300750": ConnectionError("down")},
+    )
+
+    import app.services.data.importer as imp
+    async def fake_import_one(session, reg, asset_type, code, **kw):
+        if code in registry.errors:
+            raise registry.errors[code]
+        return ("", 0)
+
+    monkeypatch.setattr(imp, "_import_one", fake_import_one)
+    recalc_calls = []
+    async def fake_recalc(session, asset_type, code, adjust_mode=None):
+        recalc_calls.append(code)
+
+    monkeypatch.setattr(imp, "recalc_for_code", fake_recalc)
+    monkeypatch.setattr(imp.asyncio, "sleep", lambda *a, **kw: asyncio.sleep(0))
+
+    await _import_task(factory, registry, {"asset_type": "stock", "code": "000001"}, 0.0)
+    await _import_task(factory, registry, {"asset_type": "stock", "code": "300750"}, 0.0)
+    assert recalc_calls == []

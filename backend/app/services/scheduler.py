@@ -14,7 +14,7 @@ from app.config import settings
 from app.database import AsyncSessionLocal
 from app.models import Etf, EtfDailyKline, Index, IndexDailyKline, IndicatorValue
 from app.services.data.universe import CORE_ETF, SECTOR_ETF, CORE_INDICES
-from app.services.indicators import adjust, macd, rsi, bollinger, keltner, atr
+from app.services.indicators.recalc import recalc_indicators as _recalc_indicators
 
 logger = logging.getLogger(__name__)
 
@@ -55,30 +55,6 @@ def _next_sync_shanghai(now: datetime | None = None) -> datetime:
 
 
 # ----- 指标计算 -----
-
-
-def _calc_indicators(df: pd.DataFrame, adjust_mode: str) -> pd.DataFrame:
-    """Apply adjustment + compute all indicators."""
-    if adjust_mode != "none" and "adj_factor" in df.columns and df["adj_factor"].notna().any():
-        df = adjust(df, adjust_mode)
-
-    m = macd(df["close"])
-    r = rsi(df["close"])
-    b = bollinger(df["close"])
-    k = keltner(df["close"], df["high"], df["low"])
-
-    df["macd_dif"] = m["dif"]
-    df["macd_dea"] = m["dea"]
-    df["macd_hist"] = m["hist"]
-    df["rsi"] = r
-    df["boll_upper"] = b["upper"]
-    df["boll_mid"] = b["mid"]
-    df["boll_lower"] = b["lower"]
-    df["keltner_upper"] = k["upper"]
-    df["keltner_mid"] = k["mid"]
-    df["keltner_lower"] = k["lower"]
-    df["atr"] = atr(df["high"], df["low"], df["close"])
-    return df
 
 
 # ----- 增量辅助函数 -----
@@ -187,77 +163,6 @@ async def _upsert_klines(session, asset_type: str, entity_id: int, df: pd.DataFr
     stmt = stmt.on_duplicate_key_update(update_cols)
     await session.execute(stmt)
     return len(rows)
-
-
-async def _recalc_indicators(session, asset_type: str, entity_id: int, code: str, adjust_mode: str) -> int:
-    """Query all klines for entity, recalc all indicators, upsert into indicator_values."""
-    if asset_type == "etf":
-        rows = (
-            await session.execute(
-                select(EtfDailyKline)
-                .where(EtfDailyKline.etf_id == entity_id)
-                .order_by(EtfDailyKline.trade_date.asc())
-            )
-        ).scalars().all()
-    elif asset_type == "index":
-        rows = (
-            await session.execute(
-                select(IndexDailyKline)
-                .where(IndexDailyKline.index_id == entity_id)
-                .order_by(IndexDailyKline.trade_date.asc())
-            )
-        ).scalars().all()
-    else:
-        return 0
-
-    if not rows:
-        return 0
-
-    df = pd.DataFrame([{
-        "trade_date": row.trade_date,
-        "open": float(row.open),
-        "high": float(row.high),
-        "low": float(row.low),
-        "close": float(row.close),
-        "volume": int(row.volume),
-        "amount": float(row.amount) if row.amount else None,
-        "adj_factor": float(row.adj_factor) if getattr(row, "adj_factor", None) else None,
-    } for row in rows])
-
-    df = _calc_indicators(df, adjust_mode)
-    df = df.dropna(subset=["macd_dif", "rsi", "boll_upper", "keltner_upper", "atr"], how="all")
-    if df.empty:
-        return 0
-
-    # 仅替换同一复权口径的桶 (indicator_values 按 adjust_mode 分桶, 见 docs/database-design.md §3.11)
-    await session.execute(delete(IndicatorValue).where(
-        IndicatorValue.asset_type == asset_type,
-        IndicatorValue.code == code,
-        IndicatorValue.adjust_mode == adjust_mode,
-    ))
-
-    records = []
-    for _, row in df.iterrows():
-        records.append({
-            "asset_type": asset_type,
-            "code": code,
-            "adjust_mode": adjust_mode,
-            "trade_date": row["trade_date"],
-            "macd_dif": round(row["macd_dif"], 6) if pd.notna(row.get("macd_dif")) else None,
-            "macd_dea": round(row["macd_dea"], 6) if pd.notna(row.get("macd_dea")) else None,
-            "macd_hist": round(row["macd_hist"], 6) if pd.notna(row.get("macd_hist")) else None,
-            "rsi": round(row["rsi"], 4) if pd.notna(row.get("rsi")) else None,
-            "boll_upper": round(row["boll_upper"], 6) if pd.notna(row.get("boll_upper")) else None,
-            "boll_mid": round(row["boll_mid"], 6) if pd.notna(row.get("boll_mid")) else None,
-            "boll_lower": round(row["boll_lower"], 6) if pd.notna(row.get("boll_lower")) else None,
-            "keltner_upper": round(row["keltner_upper"], 6) if pd.notna(row.get("keltner_upper")) else None,
-            "keltner_mid": round(row["keltner_mid"], 6) if pd.notna(row.get("keltner_mid")) else None,
-            "keltner_lower": round(row["keltner_lower"], 6) if pd.notna(row.get("keltner_lower")) else None,
-            "atr": round(row["atr"], 6) if pd.notna(row.get("atr")) else None,
-        })
-
-    session.add_all([IndicatorValue(**r) for r in records])
-    return len(records)
 
 
 # ----- 每日同步任务 -----
