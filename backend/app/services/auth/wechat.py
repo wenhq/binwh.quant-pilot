@@ -78,31 +78,37 @@ def _http() -> httpx.AsyncClient:
 
 
 async def exchange_code(code: str) -> dict:
-    """code 换 access_token/openid(官方 sns/oauth2/access_token);失败抛 WechatError."""
-    async with _http() as client:
-        resp = await client.get(
-            "https://api.weixin.qq.com/sns/oauth2/access_token",
-            params={
-                "appid": settings.wechat_open_app_id,
-                "secret": settings.wechat_open_secret,
-                "code": code,
-                "grant_type": "authorization_code",
-            },
-        )
-    data = resp.json()
+    """code 换 access_token/openid(官方 sns/oauth2/access_token);网络/非 JSON/errcode 一律抛 WechatError."""
+    try:
+        async with _http() as client:
+            resp = await client.get(
+                "https://api.weixin.qq.com/sns/oauth2/access_token",
+                params={
+                    "appid": settings.wechat_open_app_id,
+                    "secret": settings.wechat_open_secret,
+                    "code": code,
+                    "grant_type": "authorization_code",
+                },
+            )
+        data = resp.json()
+    except (httpx.HTTPError, ValueError) as exc:  # 网络错误 / 非 JSON 响应
+        raise WechatError(None, f"request failed: {exc}") from exc
     if resp.status_code != 200 or data.get("errcode"):
         raise WechatError(data.get("errcode"), data.get("errmsg", "exchange failed"))
     return data  # access_token / openid / unionid(绑定开放平台后才有)
 
 
 async def fetch_userinfo(access_token: str, openid: str) -> dict:
-    """拉取扫码用户信息(nickname 等);失败抛 WechatError."""
-    async with _http() as client:
-        resp = await client.get(
-            "https://api.weixin.qq.com/sns/userinfo",
-            params={"access_token": access_token, "openid": openid},
-        )
-    data = resp.json()
+    """拉取扫码用户信息(nickname 等);网络/非 JSON/errcode 一律抛 WechatError."""
+    try:
+        async with _http() as client:
+            resp = await client.get(
+                "https://api.weixin.qq.com/sns/userinfo",
+                params={"access_token": access_token, "openid": openid},
+            )
+        data = resp.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise WechatError(None, f"request failed: {exc}") from exc
     if resp.status_code != 200 or data.get("errcode"):
         raise WechatError(data.get("errcode"), data.get("errmsg", "userinfo failed"))
     return data
@@ -122,11 +128,9 @@ async def create_wechat_user(session: AsyncSession, openid: str, nickname: str |
     """微信首登自动建号:wx_ 前缀用户名、随机不可登录密码哈希(登录走扫码,不依赖密码)."""
     base = f"wx_{openid[:OPENID_PREFIX_MAX]}"
     username = base
-    suffix = 0
     while (
         await session.execute(select(User).where(User.username == username))
     ).scalar_one_or_none() is not None:
-        suffix += 1
         username = f"{base}_{secrets.token_hex(2)}"
     user = User(
         username=username,

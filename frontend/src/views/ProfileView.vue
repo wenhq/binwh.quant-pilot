@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { Modal, message } from 'ant-design-vue'
+import { message } from 'ant-design-vue'
 import { authState, setUser } from '../stores/auth'
 import { changePassword, getMe, getWechatBindStatus, getWechatLoginUrl, unbindWechat, updateProfile } from '../api/auth'
 
@@ -12,6 +12,9 @@ const pwdSaving = ref(false)
 
 const wechat = reactive({ bound: false, nickname: null as string | null })
 const wechatBinding = ref(false)
+const unbindOpen = ref(false)
+const unbindPassword = ref('')
+const unbindSaving = ref(false)
 
 function detailOf(e: any, fallback: string): string {
   return e?.response?.data?.detail || fallback
@@ -87,22 +90,26 @@ async function handleBindWechat() {
 }
 
 function handleUnbindWechat() {
-  Modal.confirm({
-    title: '解绑微信',
-    content: '解绑后将无法使用微信扫码登录该账号。',
-    okText: '解绑',
-    okType: 'danger',
-    cancelText: '取消',
-    onOk: async () => {
-      try {
-        await unbindWechat()
-        message.success('已解绑')
-        await loadBindStatus()
-      } catch (e: any) {
-        message.error(e?.response?.data?.detail || '解绑失败')
-      }
-    },
-  })
+  unbindPassword.value = ''
+  unbindOpen.value = true
+}
+
+async function confirmUnbind() {
+  if (!unbindPassword.value) {
+    message.error('请输入登录密码')
+    return
+  }
+  unbindSaving.value = true
+  try {
+    await unbindWechat(unbindPassword.value)
+    message.success('已解绑')
+    unbindOpen.value = false
+    await loadBindStatus()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '解绑失败')
+  } finally {
+    unbindSaving.value = false
+  }
 }
 </script>
 
@@ -152,6 +159,19 @@ function handleUnbindWechat() {
           </a-button>
           <a-button v-else danger @click="handleUnbindWechat">解绑</a-button>
         </div>
+
+        <a-modal
+          v-model:open="unbindOpen"
+          title="解绑微信"
+          ok-text="解绑"
+          ok-type="danger"
+          cancel-text="取消"
+          :confirm-loading="unbindSaving"
+          @ok="confirmUnbind"
+        >
+          <p class="bind-desc">解绑后将无法使用微信扫码登录该账号。请输入当前登录密码确认。</p>
+          <a-input-password v-model:value="unbindPassword" placeholder="登录密码" />
+        </a-modal>
       </a-tab-pane>
     </a-tabs>
   </a-card>

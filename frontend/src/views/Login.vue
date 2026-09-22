@@ -10,21 +10,29 @@ const loading = ref(false)
 const formData = ref({ username: '', password: '' })
 
 // 微信登录入口仅在服务端开关+凭据就绪时展示(login-url 403 则隐藏)
-const wechatUrl = ref('')
 const wechatReady = ref(false)
+const wechatLoading = ref(false)
 
 onMounted(async () => {
   try {
-    const { url } = await getWechatLoginUrl()
-    wechatUrl.value = url
+    await getWechatLoginUrl()
     wechatReady.value = true
   } catch {
     wechatReady.value = false
   }
 })
 
-function handleWechatLogin() {
-  if (wechatUrl.value) window.location.href = wechatUrl.value
+async function handleWechatLogin() {
+  // 点击时取 URL:state Cookie TTL 10 分钟,预取缓存的链接放久了会因 state 过期而失败
+  wechatLoading.value = true
+  try {
+    const { url } = await getWechatLoginUrl()
+    window.location.href = url
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '微信登录未开启')
+    wechatReady.value = false
+    wechatLoading.value = false
+  }
 }
 
 async function handleLogin() {
@@ -60,7 +68,7 @@ async function handleLogin() {
         </a-form-item>
         <a-divider v-if="wechatReady" plain style="margin: 4px 0 12px">或</a-divider>
         <a-form-item v-if="wechatReady">
-          <a-button block size="large" style="background: #07c160; color: #fff" @click="handleWechatLogin">
+          <a-button block size="large" style="background: #07c160; color: #fff" :loading="wechatLoading" @click="handleWechatLogin">
             <WechatOutlined /> 微信扫码登录
           </a-button>
         </a-form-item>

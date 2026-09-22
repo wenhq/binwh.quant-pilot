@@ -45,6 +45,7 @@ export async function getWechatBindStatus(): Promise<WechatBindStatus> {
   return data
 }
 
-export async function unbindWechat() {
-  await api.delete('/auth/wechat/unbind')
+export async function unbindWechat(password: string) {
+  // 解绑须验证登录密码:微信建号账号的密码为随机不可知值,验证不过即阻止(防失去唯一登录方式)
+  await api.delete('/auth/wechat/unbind', { data: { password } })
 }

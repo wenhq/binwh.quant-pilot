@@ -57,6 +57,20 @@ async def ensure_users_profile_columns(conn: Connection) -> bool:
     return altered
 
 
+async def ensure_users_email_index(conn: Connection) -> bool:
+    """补 users.email 唯一索引(ALTER 加列不会带索引,须与模型 unique=True 对齐);幂等."""
+    def _index_names(sync_conn: Connection) -> set[str]:
+        return {i["name"] for i in inspect(sync_conn).get_indexes("users")}
+
+    names = await conn.run_sync(_index_names)
+    if "ix_users_email" in names:
+        logger.info("users.email 唯一索引已存在,跳过")
+        return False
+    logger.info("为 users.email 创建唯一索引 ...")
+    await conn.execute(text("CREATE UNIQUE INDEX ix_users_email ON users (email)"))
+    return True
+
+
 async def _columns(conn: Connection) -> set[str]:
     return await conn.run_sync(lambda c: _users_column_names(c))
 
@@ -64,10 +78,11 @@ async def _columns(conn: Connection) -> set[str]:
 async def migrate_user_management() -> None:
     logger.info("步骤 1/2: create_all 同步新表(invitations / system_settings / user_identities) ...")
     await init_db()
-    logger.info("步骤 2/2: 检查并补齐 users 新列(role / email / nickname) ...")
+    logger.info("步骤 2/2: 检查并补齐 users 新列(role / email / nickname)与索引 ...")
     async with engine.begin() as conn:
         await ensure_users_role_column(conn)
         await ensure_users_profile_columns(conn)
+        await ensure_users_email_index(conn)
     logger.info("迁移完成")
 
 

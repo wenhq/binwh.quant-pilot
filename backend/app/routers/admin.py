@@ -16,7 +16,12 @@ from app.models.user import User
 from app.models.user_identity import UserIdentity
 from app.schemas.admin import AdminSettingsUpdateRequest, AdminUserUpdateRequest, InvitationCreateRequest
 from app.services.auth import invitations as invitation_service
-from app.services.auth.config import REGISTRATION_OPEN_KEY, registration_open_value
+from app.services.auth.config import (
+    REGISTRATION_OPEN_KEY,
+    WECHAT_ENABLED_KEY,
+    registration_open_value,
+    wechat_enabled_value,
+)
 from app.services.auth.security import hash_password
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -153,13 +158,6 @@ async def revoke_invitation(invitation_id: int):
 
 # ---- 注册开关与微信登录开关 ----
 
-WECHAT_ENABLED_KEY = "wechat_login_enabled"  # 键缺失=关闭(新功能默认收,与注册开关相反)
-
-
-def _wechat_enabled_value(row: SystemSetting | None) -> bool:
-    return row is not None and row.setting_value == "true"
-
-
 async def _upsert_bool_setting(session, key: str, value: bool) -> None:
     """布尔设置键 upsert;并发首建撞主键时回退为更新(get-then-insert 竞态兜底)."""
     setting_value = "true" if value else "false"
@@ -185,7 +183,7 @@ async def get_settings():
         wx_row = await session.get(SystemSetting, WECHAT_ENABLED_KEY)
         return {
             "registration_open": registration_open_value(reg_row),
-            "wechat_login_enabled": _wechat_enabled_value(wx_row),
+            "wechat_login_enabled": wechat_enabled_value(wx_row),
         }
 
 
@@ -201,5 +199,5 @@ async def update_settings(body: AdminSettingsUpdateRequest):
         wx_row = await session.get(SystemSetting, WECHAT_ENABLED_KEY)
         return {
             "registration_open": registration_open_value(reg_row),
-            "wechat_login_enabled": _wechat_enabled_value(wx_row),
+            "wechat_login_enabled": wechat_enabled_value(wx_row),
         }

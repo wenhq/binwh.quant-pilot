@@ -14,7 +14,7 @@ date: 2026-08-31
 - **统一前缀**：所有业务路由挂载在 `/api` 前缀下，由 `backend/app/main.py` 统一 `include_router(..., prefix="/api")`。
 - **数据格式**：请求体与响应体均为 `application/json`；认证凭证不走请求体/请求头，走 httpOnly Cookie（见第 2 节）。
 - **部署拓扑与同源**：生产环境由 frontend 容器内 nginx 将 `/api/` 同源反向代理至 `http://backend:8000/api/`（`frontend/nginx.conf`），前后端同源、无跨域（FR-DEPLOY-004）；开发环境由 Vite dev server 将 `/api` 代理至 `http://localhost:8000`（`frontend/vite.config.ts`）。
-- **端点总数**：38 个 —— health 1 + auth 5 + wechat 4 + admin 9 + data 8 + indicators 4 + market_regime 4。
+- **端点总数**：38 个 —— health 1 + auth 8 + wechat 4 + admin 9 + data 8 + indicators 4 + market_regime 4。
 - **后端技术栈**：FastAPI + SQLAlchemy 2.x (async) + MySQL；市场状态识别管线（hmmlearn）为可选加载，仅影响训练端点可用性，不影响查询端点（FR-REGIME-007）。
 
 | 模块 | 路由文件 | 路由级前缀 | 端点数 |
@@ -286,7 +286,7 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 | --- | --- | --- |
 | `GET /login-url?intent=login\|bind` | 公开 | 开关+凭据未就绪 → 403；否则返回 qrconnect URL，`state` 写 httpOnly SameSite=Lax Cookie（TTL 10 分钟） |
 | `GET /callback?code&state` | 公开 | 微信顶层重定向落点：校验 state Cookie（用后即清）→ code 换身份 → 已绑定登录（签发双 Cookie）/ 未绑定按注册开关建号或拒绝 → `302` 至 `<callback_base>/#/wechat-result?status=ok\|created\|closed\|conflict\|error` |
-| `DELETE /unbind` | 需登录 | 解绑当前账号微信；未绑定 404 `"当前账号未绑定微信"` |
+| `DELETE /unbind`（请求体 `{"password"}`） | 需登录 | 解绑前验证登录密码——微信建号账号的密码为随机不可知值，验证不过即阻止解绑，防止失去唯一登录方式后锁死；未绑定 404 `"当前账号未绑定微信"` |
 | `GET /bind-status` | 需登录 | `{"bound": bool, "wechat_nickname": str|null}` |
 
 - 安全约定：code（10 分钟一次性）只在服务端兑换，微信 access_token/secret 绝不回传前端或写日志；state 校验失败统一 302 `status=error`。
@@ -788,12 +788,12 @@ K 线 + 全部指标一次返回（前端图表渲染主接口）。指标值含
 
 #### 4.6.8 GET /api/admin/settings
 
-- **成功响应** `200`：`{ "registration_open": true }`。键缺失视为开放（FR-AUTH-013）。
+- **成功响应** `200`：`{"registration_open": true, "wechat_login_enabled": false}`。registration_open 键缺失视为开放；wechat_login_enabled 键缺失视为关闭（FR-AUTH-013/023）。
 
 #### 4.6.9 PATCH /api/admin/settings
 
-- **请求体**：`AdminSettingsUpdateRequest { "registration_open": boolean }`；其他键被忽略。
-- **成功响应** `200`：`{ "registration_open": <新值> }`。
+- **请求体**：`AdminSettingsUpdateRequest { "registration_open"?: boolean, "wechat_login_enabled"?: boolean }`——两键均可选（仅更新出现的键）；其他键被忽略。
+- **成功响应** `200`：`{"registration_open": <当前值>, "wechat_login_enabled": <当前值>}`。
 - **追溯**：FR-AUTH-013。
 
 ---
@@ -870,7 +870,7 @@ const api = axios.create({
 
 | 前端模块 | 调用 |
 | --- | --- |
-| `api/auth.ts` | `POST /auth/login`、`POST /auth/register`（支持 `invite_token`）、`GET /auth/me`、`POST /auth/logout` |
+| `api/auth.ts` | `POST /auth/login`、`POST /auth/register`（支持 `invite_token`）、`GET /auth/me`、`POST /auth/logout`、`POST /auth/change-password`、`GET/PATCH /auth/profile`、`GET /auth/wechat/login-url`、`GET /auth/wechat/bind-status`、`DELETE /auth/wechat/unbind`（须验证登录密码） |
 | `api/admin.ts` | `GET /admin/users`、`PATCH /admin/users/{id}`、`DELETE /admin/users/{id}`、`POST /admin/users/{id}/reset-password`、`POST /admin/invitations`、`GET /admin/invitations`、`POST /admin/invitations/{id}/revoke`、`GET /admin/settings`、`PATCH /admin/settings` |
 | `api/auth.ts`（第二轮） | `POST /auth/change-password`、`GET/PATCH /auth/profile`、`GET /auth/wechat/login-url`、`GET /auth/wechat/bind-status`、`DELETE /auth/wechat/unbind`；微信回调 `GET /auth/wechat/callback` 由浏览器顶层跳转触达，前端只消费其 302 落点 `/#/wechat-result?status=` |
 | `api/etf.ts` | `GET /data/etfs`、`GET /data/etf/{code}/daily?limit=` |

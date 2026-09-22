@@ -227,9 +227,13 @@ async def test_callback_bind_intent_binds_to_current_user(client, wechat_credent
     resp2 = await client.get(url2, follow_redirects=False)
     assert "status=ok" in resp2.headers["location"]
 
-    # 解绑后再解绑 → 404
-    assert (await client.delete("/api/auth/wechat/unbind")).status_code == 200
-    assert (await client.delete("/api/auth/wechat/unbind")).status_code == 404
+    # 解绑需密码验证;解绑后再解绑 → 404
+    wrong = await client.request("DELETE", "/api/auth/wechat/unbind", json={"password": "wrongpass1"})
+    assert wrong.status_code == 400
+    ok = await client.request("DELETE", "/api/auth/wechat/unbind", json={"password": "ownerpass"})
+    assert ok.status_code == 200
+    again = await client.request("DELETE", "/api/auth/wechat/unbind", json={"password": "ownerpass"})
+    assert again.status_code == 404
     assert (await client.get("/api/auth/wechat/bind-status")).json()["bound"] is False
 
 
