@@ -213,6 +213,17 @@ cd backend && uv run python scripts/migrate_user_management.py
 docker compose up -d --build
 ```
 
+**升级（存量部署，指标复权分桶）**：`indicator_values` 表新增 `adjust_mode` 列、唯一键由三列扩为四列 `(asset_type, code, adjust_mode, trade_date)`。`create_all` 不会 ALTER 已存在的表，缺列时所有指标写入报 `Unknown column 'adjust_mode'`、四个指标查询接口 500。若落后于指标分桶版本，在同一停机窗口内追加执行（幂等，可重复）：
+
+```bash
+# 承接上文第 3 步之后（已停服、已拉码）；未做过 v1.1 的部署先跑 migrate_user_management.py
+cd backend && uv run python scripts/migrate_indicator_adjust_mode.py
+#    补列 → 按 asset_type 回填口径（etf=forward / index、stock=none，与调度器一致）→ 重建四列唯一键
+# 再执行上文第 4 步启动
+```
+
+回滚提示：加列与回填对老代码向后兼容（老代码忽略新列）；但四列唯一键生效后，老镜像的指标 delete 仍按 `(asset_type, code)` 匹配、insert 不带 `adjust_mode` 会因 NOT NULL 失败——回滚镜像前确认不再有老镜像写入指标。
+
 **首次部署（全新库）**：无需上述脚本，`docker compose up -d` 后 backend 首次启动 `init_db()` → `create_all` 建出全部 16 张表（`users.role` 有 DDL 默认 `'user'`）；**首个注册的用户自动成为 admin**（FR-AUTH-012），登录后即可在管理页关闭注册。
 
 事实核查（以代码为准）：

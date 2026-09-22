@@ -13,7 +13,10 @@ const loading = ref(false)
 const data = ref<IndicatorData[]>([])
 const assetType = ref(props.defaultAssetType || 'etf')
 const code = ref(props.defaultCode || '510300')
-const adjustMode = ref('forward')
+// 缓存桶写入口径: ETF=forward, 指数/个股=none(与后端 _DEFAULT_MODE_BY_TYPE 一致);
+// 切换资产类型时重置,否则指数请求会拿 forward 口径永远打不中 none 桶的缓存
+const defaultModeFor = (t: string) => (t === 'etf' ? 'forward' : 'none')
+const adjustMode = ref(defaultModeFor(assetType.value))
 const showMACD = ref(true)
 const showRSI = ref(false)
 const showBoll = ref(true)
@@ -47,6 +50,9 @@ onMounted(() => {
   loadData()
 })
 
+watch(assetType, (t) => {
+  adjustMode.value = defaultModeFor(t) // 切换资产类型重置复权口径
+})
 watch([assetType, code, adjustMode], loadData)
 </script>
 

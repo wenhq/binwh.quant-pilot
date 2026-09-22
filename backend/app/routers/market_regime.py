@@ -27,6 +27,23 @@ router = APIRouter(
 _bg_tasks: dict[str, asyncio.Task] = {}
 
 
+def _train_busy_detail(*keys: str) -> str | None:
+    """训练防重入闸(同步/后台模式都过):返回 409 detail,空闲返回 None.
+
+    覆盖 train_A / train_HK / train_all 三类 key——train_all 运行时
+    _run_all_bg 不注册分市场 key,故分市场触发也必须能看到 train_all,
+    否则会并发起第三个全市场管线(2026-09-22 审查修复)。
+    """
+    from app.services.bg import first_running
+
+    busy = first_running(_bg_tasks, *keys)
+    if busy is None:
+        return None
+    if busy == "train_all":
+        return "train_all already running"
+    return f"train already running for market {busy.removeprefix('train_')}"
+
+
 async def _run_bg(market: str) -> None:
     from app.services.market_regime.pipeline import run_pipeline
 
@@ -45,10 +62,10 @@ async def train_market(market: str, background: bool = True):
     """触发单市场训练. 默认后台跑; background=False 同步等结果."""
     if market not in ("A", "HK"):
         raise HTTPException(status_code=400, detail="market 必须是 A 或 HK")
+    detail = _train_busy_detail(f"train_{market}", "train_all")
+    if detail:
+        raise HTTPException(status_code=409, detail=detail)
     if background:
-        running = _bg_tasks.get(f"train_{market}")
-        if running is not None and not running.done():
-            raise HTTPException(status_code=409, detail=f"train already running for market {market}")
         _bg_tasks[f"train_{market}"] = asyncio.create_task(_run_bg(market))
         return {
             "status": "started",
@@ -73,11 +90,10 @@ async def train_market(market: str, background: bool = True):
 @router.post("/train_all")
 async def train_all(background: bool = True):
     """触发 A + HK 两市场训练 (各自独立, 某市场失败不影响另一市场)."""
+    detail = _train_busy_detail("train_A", "train_HK", "train_all")
+    if detail:
+        raise HTTPException(status_code=409, detail=detail)
     if background:
-        for market in ("A", "HK"):
-            running = _bg_tasks.get(f"train_{market}")
-            if running is not None and not running.done():
-                raise HTTPException(status_code=409, detail=f"train already running for market {market}")
         _bg_tasks["train_all"] = asyncio.create_task(_run_all_bg())
         return {"status": "started", "hint": "GET /api/market_regime/runs/A"}
     from app.services.market_regime.pipeline import run_all_markets

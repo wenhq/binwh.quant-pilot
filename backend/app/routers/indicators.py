@@ -31,11 +31,22 @@ router = APIRouter(
     dependencies=[Depends(get_current_user)],
 )
 
+# 缓存桶写入口径(调度器/迁移/回填三处一致的规则): ETF=forward, 指数/个股=none。
+# 端点缺省口径按资产类型解析——否则默认 forward 会让指数缓存(none 桶)永远不可达,
+# 每次请求都退实时计算(2026-09-22 审查修复)。
+_DEFAULT_MODE_BY_TYPE = {"etf": "forward", "index": "none", "stock": "none"}
+
+
+def _resolve_adjust_mode(asset_type: str, adjust_mode: str | None) -> str:
+    """显式传参优先;缺省按资产类型取缓存写入口径."""
+    return adjust_mode or _DEFAULT_MODE_BY_TYPE.get(asset_type, "forward")
+
 
 async def _load_klines(
-    asset_type: str, code: str, limit: int = 120, adjust_mode: str = "forward"
+    asset_type: str, code: str, limit: int = 120, adjust_mode: str | None = None
 ) -> pd.DataFrame:
     """Load klines from DB into a DataFrame with OHLCV + adj_factor."""
+    adjust_mode = _resolve_adjust_mode(asset_type, adjust_mode)
     async with AsyncSessionLocal() as session:
         if asset_type == "etf":
             entity = (await session.execute(select(Etf).where(Etf.code == code))).scalar_one_or_none()
@@ -98,7 +109,7 @@ async def _load_klines(
 
 
 async def _load_indicators(
-    asset_type: str, code: str, limit: int = 120, adjust_mode: str = "forward"
+    asset_type: str, code: str, limit: int = 120, adjust_mode: str | None = None
 ) -> list[dict[str, Any]] | None:
     """Try loading indicators from indicator_values table for the given adjust_mode.
 
@@ -106,6 +117,7 @@ async def _load_indicators(
     computation) — keeps kline and indicator adjustment consistent, see
     docs/database-design.md §3.11.
     """
+    adjust_mode = _resolve_adjust_mode(asset_type, adjust_mode)
     async with AsyncSessionLocal() as session:
         q = (
             select(IndicatorValue)
@@ -146,7 +158,7 @@ async def get_macd(
     asset_type: str,
     code: str,
     limit: int = 120,
-    adjust_mode: str = "forward",
+    adjust_mode: str | None = None,
     fast: int = 12,
     slow: int = 26,
     signal: int = 9,
@@ -174,7 +186,7 @@ async def get_rsi(
     asset_type: str,
     code: str,
     limit: int = 120,
-    adjust_mode: str = "forward",
+    adjust_mode: str | None = None,
     period: int = 14,
 ):
     """Return RSI indicator for the given asset."""
@@ -200,7 +212,7 @@ async def get_boll(
     asset_type: str,
     code: str,
     limit: int = 120,
-    adjust_mode: str = "forward",
+    adjust_mode: str | None = None,
     period: int = 20,
     std_dev: float = 2.0,
 ):
@@ -237,7 +249,7 @@ async def get_all_indicators(
     asset_type: str,
     code: str,
     limit: int = 120,
-    adjust_mode: str = "forward",
+    adjust_mode: str | None = None,
     macd_fast: int = 12,
     macd_slow: int = 26,
     macd_signal: int = 9,
@@ -274,7 +286,7 @@ async def get_all_indicators(
                 "keltner_lower": iv["keltner_lower"] if iv else None,
                 "atr": iv["atr"] if iv else None,
             })
-        return {"code": code, "adjust_mode": adjust_mode, "data": data, "source": "db"}
+        return {"code": code, "adjust_mode": _resolve_adjust_mode(asset_type, adjust_mode), "data": data, "source": "db"}
 
     m = macd(df["close"], fast=macd_fast, slow=macd_slow, signal=macd_signal)
     r = rsi(df["close"], period=rsi_period)
@@ -306,7 +318,7 @@ async def get_all_indicators(
 
     return {
         "code": code,
-        "adjust_mode": adjust_mode,
+        "adjust_mode": _resolve_adjust_mode(asset_type, adjust_mode),
         "data": data,
         "source": "realtime",
     }

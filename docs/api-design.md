@@ -501,7 +501,7 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `limit` | int | 120 | 最近 N 个交易日 |
-| `adjust_mode` | str | `"forward"` | `forward` / `backward` / `none`（决定读哪个缓存桶或实时计算口径） |
+| `adjust_mode` | str | 缺省按资产类型解析（etf=`forward`，index/stock=`none`，即调度器缓存写入口径） | `forward` / `backward` / `none`（决定读哪个缓存桶或实时计算口径；显式传参优先于缺省解析） |
 | `fast` | int | 12 | MACD 快线周期（仅实时路径生效） |
 | `slow` | int | 26 | MACD 慢线周期（仅实时路径生效） |
 | `signal` | int | 9 | 信号线周期（仅实时路径生效） |

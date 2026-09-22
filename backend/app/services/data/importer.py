@@ -302,8 +302,11 @@ async def run_import(
         async with sem:
             await _import_task(session_factory, registry, task, rate)
 
-    await asyncio.gather(*(handle(t) for t in tasks))
-    prog.running = False
+    try:
+        await asyncio.gather(*(handle(t) for t in tasks))
+    finally:
+        # 异常路径也必须复位: running 卡在 True 会让 409 防重入闸永久拒绝后续导入
+        prog.running = False
     return prog
 
 
@@ -350,6 +353,9 @@ async def _import_task(session_factory, registry: DataSourceRegistry, task: dict
                     err.error_msg = msg
             else:
                 # 普通导入路径: 已有待重试行则更新,否则插新行
+                # 已知残余竞态: 两个任务同 (asset_type, code) 并发失败时 SELECT 可能都看不到
+                # 待重试行而各插一行(import_errors 按设计无唯一键——历史错误行需保留)。
+                # 现实路径已收窄: 409 防重入闸禁止并发导入、universe 展平不产生重复 code。
                 pending = (await session.execute(
                     select(ImportError).where(
                         ImportError.asset_type == asset_type,
@@ -402,8 +408,11 @@ async def retry_errors(session_factory, registry: DataSourceRegistry | None = No
                     err.retried_at = datetime.now()
                     await s.commit()
 
-    await asyncio.gather(*(handle(t) for t in tasks))
-    prog.running = False
+    try:
+        await asyncio.gather(*(handle(t) for t in tasks))
+    finally:
+        # 异常路径也必须复位(防重入闸依赖 running,卡 True 会永久 409)
+        prog.running = False
     return prog
 
 

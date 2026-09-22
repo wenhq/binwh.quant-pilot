@@ -159,14 +159,18 @@ async def _backfill_one(
         logger.info(f"OK {asset_type} {code}: {len(records)} indicator rows")
 
 
-async def main(asset: str = "all", adjust_mode: str = "forward") -> None:
+# 与调度器 _recalc_indicators 写入规则、迁移脚本回填映射一致: ETF=forward, 指数=none
+_BACKFILL_MODE_BY_TYPE = {"etf": "forward", "index": "none"}
+
+
+async def main(asset: str = "all") -> None:
     await init_db()
     if asset in ("etf", "all"):
         logger.info("Backfilling ETFs...")
-        await backfill_etf(adjust_mode)
+        await backfill_etf(_BACKFILL_MODE_BY_TYPE["etf"])
     if asset in ("index", "all"):
         logger.info("Backfilling indices...")
-        await backfill_index(adjust_mode)
+        await backfill_index(_BACKFILL_MODE_BY_TYPE["index"])
 
 
 if __name__ == "__main__":

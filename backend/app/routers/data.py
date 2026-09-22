@@ -104,22 +104,23 @@ _bg_tasks: dict[str, asyncio.Task] = {}
 
 
 def _import_busy() -> bool:
-    """batch 与 retry 共享运行态: 任一后台任务未结束或 progress 仍在跑即视为忙(防重入)."""
+    """batch 与 retry 共享运行态: 任一后台任务未结束或 progress 仍在跑即视为忙(防重入).
+
+    同步模式(background=False)同样先过此闸——否则后台跑着一份、同步再起一份,
+    两份任务池并发写库且 reset_progress 会互清进度(2026-09-22 审查修复)。
+    """
+    from app.services.bg import any_running
     from app.services.data.importer import get_progress
-    for key in ("batch", "retry"):
-        t = _bg_tasks.get(key)
-        if t is not None and not t.done():
-            return True
-    return get_progress().running
+    return any_running(_bg_tasks, "batch", "retry") or get_progress().running
 
 
 @router.post("/import/batch")
 async def import_batch(background: bool = True):
     """限速并发导入整个 universe (沪深300个股 + 核心指数/ETF). 默认后台跑."""
     from app.services.data.importer import run_import
+    if _import_busy():
+        raise HTTPException(status_code=409, detail="import already running")
     if background:
-        if _import_busy():
-            raise HTTPException(status_code=409, detail="import already running")
         task = asyncio.create_task(run_import(AsyncSessionLocal))
         _bg_tasks["batch"] = task
         return {"status": "started", "background": True, "hint": "GET /data/import/progress"}
@@ -131,9 +132,9 @@ async def import_batch(background: bool = True):
 async def import_retry(background: bool = True):
     """重试 import_errors 中 retried_at IS NULL 的标的 (仅成功时回写 retried_at)."""
     from app.services.data.importer import retry_errors
+    if _import_busy():
+        raise HTTPException(status_code=409, detail="import already running")
     if background:
-        if _import_busy():
-            raise HTTPException(status_code=409, detail="import already running")
         task = asyncio.create_task(retry_errors(AsyncSessionLocal))
         _bg_tasks["retry"] = task
         return {"status": "started", "background": True}

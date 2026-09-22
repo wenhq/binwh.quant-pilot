@@ -119,3 +119,49 @@ async def test_import_startable_after_task_done(client, monkeypatch):
     resp = await client.post("/api/data/import/batch")
     assert resp.status_code == 200
     assert resp.json()["status"] == "started"
+
+
+async def test_train_all_running_blocks_every_train_trigger(client):
+    """train_all 运行中: train_all 自身与 A/HK 单市场触发全部 409.
+
+    曾因守卫只查 train_A/train_HK(而 _run_all_bg 不注册分市场 key),
+    train_all 可被重复触发出多个全市场管线(2026-09-22 审查修复)。
+    """
+    await _login(client)
+    regime_router._bg_tasks["train_all"] = await _pending_task()
+
+    resp_all = await client.post("/api/market_regime/train_all")
+    assert resp_all.status_code == 409
+    assert "train_all" in resp_all.json()["detail"]
+    assert (await client.post("/api/market_regime/train/A")).status_code == 409
+    assert (await client.post("/api/market_regime/train/HK")).status_code == 409
+
+
+async def test_import_sync_path_also_guarded(client, monkeypatch):
+    """background=False 同步路径同样过防重入闸.
+
+    曾因 409 检查藏在 if background: 内,同步导入会与后台导入并发跑两份,
+    且 reset_progress 互清进度(2026-09-22 审查修复)。
+    """
+    import app.services.data.importer as imp
+
+    async def _noop(factory) -> None:
+        return None
+
+    monkeypatch.setattr(imp, "run_import", _noop)
+    await _login(client)
+    data_router._bg_tasks["batch"] = await _pending_task()
+
+    resp = await client.post("/api/data/import/batch", params={"background": False})
+    assert resp.status_code == 409
+    resp_retry = await client.post("/api/data/import/retry", params={"background": False})
+    assert resp_retry.status_code == 409
+
+
+async def test_train_sync_path_also_guarded(client):
+    """训练同步路径同样过防重入闸(防同市场并发双管线)."""
+    await _login(client)
+    regime_router._bg_tasks["train_A"] = await _pending_task()
+
+    resp = await client.post("/api/market_regime/train/A", params={"background": False})
+    assert resp.status_code == 409
