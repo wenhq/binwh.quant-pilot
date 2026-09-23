@@ -1,7 +1,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -216,16 +216,33 @@ async def list_etfs():
     """List all ETFs with latest close and change."""
     async with AsyncSessionLocal() as session:
         etfs = (await session.execute(select(Etf))).scalars().all()
+        if not etfs:
+            return {"etfs": []}
+
+        # 单查询取每只 ETF 最近 2 根 K 线(MySQL 8 窗口函数),消除逐 ETF 的 N+1 查询(TD-05)
+        etf_ids = [e.id for e in etfs]
+        rn = func.row_number().over(
+            partition_by=EtfDailyKline.etf_id,
+            order_by=EtfDailyKline.trade_date.desc(),
+        ).label("rn")
+        top2 = (
+            select(EtfDailyKline, rn)
+            .where(EtfDailyKline.etf_id.in_(etf_ids))
+            .subquery()
+        )
+        rows = (
+            await session.execute(
+                select(top2).where(top2.c.rn <= 2).order_by(top2.c.etf_id, top2.c.trade_date.desc())
+            )
+        ).all()
+
+        by_etf: dict[int, list] = {}
+        for row in rows:
+            by_etf.setdefault(row.etf_id, []).append(row)
+
         result = []
         for etf in etfs:
-            latest = (
-                await session.execute(
-                    select(EtfDailyKline)
-                    .where(EtfDailyKline.etf_id == etf.id)
-                    .order_by(EtfDailyKline.trade_date.desc())
-                    .limit(2)
-                )
-            ).scalars().all()
+            latest = by_etf.get(etf.id, [])
             if not latest:
                 continue
             close = float(latest[0].close)
