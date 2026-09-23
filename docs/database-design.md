@@ -75,7 +75,9 @@ DATABASE_URL=mysql+aiomysql://user:password@your-rds-host.mysql.rds.aliyuncs.com
 
 ```mermaid
 erDiagram
-    stocks               ||--o{ stock_daily_klines  : "stock_id (ON DELETE CASCADE)"
+    stocks               ||--o{ stock_daily_klines   : "stock_id (ON DELETE CASCADE)"
+    stocks               ||--o{ stock_weekly_klines  : "stock_id (ON DELETE CASCADE)"
+    stocks               ||--o{ stock_monthly_klines : "stock_id (ON DELETE CASCADE)"
     indices              ||--o{ index_daily_klines  : "index_id (ON DELETE CASCADE)"
     etfs                 ||--o{ etf_daily_klines    : "etf_id (ON DELETE CASCADE)"
     funds                ||--o{ fund_daily_klines   : "fund_id (ON DELETE CASCADE)"
@@ -83,7 +85,7 @@ erDiagram
     users                ||--o{ invitations         : "created_by / used_by"
 ```
 
-物理外键仅以上六组。其余为**逻辑关联**（无外键约束）：
+物理外键仅以上八组。其余为**逻辑关联**（无外键约束）：
 
 - `instruments` — 独立全局代码目录，用 `code` 主键与四张元信息表按 code 对应，不持有任何 OHLCV 外键；
 - `indicator_values` — 用 `(asset_type, code)` 字符串组合对应元信息表，不设外键（原因见 4.2/设计意图）；
@@ -99,6 +101,7 @@ erDiagram
 | 用户管理 | `invitations` `system_settings` | 邀请注册链接（仅哈希）与运行时设置（注册开关） |
 | 行情·元信息 | `stocks` `indices` `etfs` `funds` | 四类标的的元信息与代码唯一性锚点 |
 | 行情·日线 | `stock_daily_klines` `index_daily_klines` `etf_daily_klines` `fund_daily_klines` | 各类标的的日级时间序列（OHLCV / 净值） |
+| 行情·周期线 | `stock_weekly_klines` `stock_monthly_klines` | 个股周/月线（期末因子归一 raw，仅股票；见 3.17/3.18 与 4.3） |
 | 行情·注册表 | `instruments` | 跨资产类别的统一代码目录（code → 类型/市场/数据源/分类/跟踪关系） |
 | 指标 | `indicator_values` | MACD/RSI/Bollinger/Keltner/ATR 指标宽表，一行 = (资产, 代码, 交易日) |
 | 状态 | `regime_runs` `regime_states` | 市场状态识别的训练运行记录与逐日状态序列 |
@@ -110,7 +113,7 @@ erDiagram
 
 ## 3. 表结构明细
 
-共 16 张表。列定义表格格式：**列名 | 类型 | 可空 | 默认 | 说明**。其中"默认"区分数据库默认（`DEFAULT xxx`，即 DDL 中真实存在）与 Python 侧默认（SQLAlchemy `default=`，仅 ORM insert 时生效，DDL 中无默认值）。
+共 18 张表。列定义表格格式：**列名 | 类型 | 可空 | 默认 | 说明**。其中"默认"区分数据库默认（`DEFAULT xxx`，即 DDL 中真实存在）与 Python 侧默认（SQLAlchemy `default=`，仅 ORM insert 时生效，DDL 中无默认值）。
 
 ### 3.1 users
 
@@ -159,13 +162,15 @@ erDiagram
 | id | INT AUTO_INCREMENT | 否 | — | 主键 |
 | stock_id | INT | 否 | — | 外键 → `stocks.id`，`ON DELETE CASCADE`，有索引 |
 | trade_date | DATE | 否 | — | 交易日期 |
-| open | DECIMAL(12,3) | 否 | — | 开盘价 |
-| close | DECIMAL(12,3) | 否 | — | 收盘价 |
-| high | DECIMAL(12,3) | 否 | — | 最高价 |
-| low | DECIMAL(12,3) | 否 | — | 最低价 |
-| volume | BIGINT | 否 | Python 侧 `0` | 成交量（手）；DDL 无默认值 |
-| amount | DECIMAL(20,3) | 是 | NULL | 成交额（元），部分源缺失时为 NULL |
-| adj_factor | DECIMAL(12,6) | 是 | NULL | 复权因子；复权价的存储策略见 4.3 |
+| open | DECIMAL(12,3) | 否 | — | 开盘价（不复权原始价） |
+| close | DECIMAL(12,3) | 否 | — | 收盘价（不复权原始价） |
+| high | DECIMAL(12,3) | 否 | — | 最高价（不复权原始价） |
+| low | DECIMAL(12,3) | 否 | — | 最低价（不复权原始价） |
+| volume | BIGINT | 否 | Python 侧 `0` | 成交量（**股**；2026-09-23 全市场初始化后统一为股，此前文档误记"手"） |
+| amount | DECIMAL(20,3) | 是 | NULL | 成交额（元） |
+| adj_factor | DECIMAL(12,6) | 是 | NULL | 累计复权因子（后复权=价×factor，前复权=价×factor/latest）；复权价的存储策略见 4.3 |
+| pre_close | DECIMAL(12,3) | 是 | NULL | 交易所口径昨收（除权日为**除权参考价**，不可由 OHLC 推导，故落库）；2026-09-23 新增 |
+| status | VARCHAR(16) | 是 | NULL | 当日事件标记：`trade` / `suspend` / `XD` / `XR` / `DR` / `N`（上市首日）；停牌行照常入库（close=preclose、volume=0）；2026-09-23 新增 |
 
 - **主键**：`id`
 - **唯一键**：`uq_stock_date (stock_id, trade_date)` —— 幂等导入（`ON DUPLICATE KEY UPDATE`）的冲突判定键
@@ -440,6 +445,38 @@ erDiagram
 - **主键**：`setting_key`
 - **外键表文件**：`backend/app/models/system_setting.py`
 
+### 3.17 stock_weekly_klines
+
+**用途**：个股周线（2026-09-23 全市场行情初始化新增，由日线聚合物化，见 `backend/scripts/import_stocks_from_parquet.py` + `backend/app/services/data/aggregation.py`）。
+**追溯**：FR-DATA-001、FR-DATA-009（唯一键支撑幂等重灌）。
+
+| 列名 | 类型 | 可空 | 默认 | 说明 |
+|------|------|------|------|------|
+| id | INT AUTO_INCREMENT | 否 | — | 主键 |
+| stock_id | INT | 否 | — | 外键 → `stocks.id`，`ON DELETE CASCADE`，有索引 |
+| trade_date | DATE | 否 | — | **周内最后一个有成交的交易日**（非日历周五；跨年周归其周五所在周） |
+| open | DECIMAL(12,3) | 否 | — | 周内首个有成交日的开盘价 × 期末因子归一比 |
+| close | DECIMAL(12,3) | 否 | — | 周内最后有成交日的收盘价（归一比为 1，即真实未复权价） |
+| high | DECIMAL(12,3) | 否 | — | 归一后周最高价 |
+| low | DECIMAL(12,3) | 否 | — | 归一后周最低价 |
+| volume | BIGINT | 否 | Python 侧 `0` | 周成交量合计（股，不缩放；停牌日剔除） |
+| amount | DECIMAL(20,3) | 是 | NULL | 周成交额合计（元，同价格口径缩放） |
+| adj_factor | DECIMAL(12,6) | 是 | NULL | 周内最后有成交日的累计复权因子（归一锚点） |
+
+- **主键**：`id`；**唯一键**：`uq_stock_date (stock_id, trade_date)`；**二级索引**：`stock_id`
+- **存储口径（重要）**：OHLC/amount 为**期末因子归一 raw**——聚合前组内每行价格先乘 `adj_factor_day / 周末 adj_factor`，使"周线复权 == 日线逐日复权后重采样"严格成立（否则跨除权周的周 open 与 close 不连续）。还原真实未复权价 = 存储值 ÷ 归一比（归一比可由日线 `adj_factor` 重算，信息不丢）。停牌行（volume=0）不参与聚合，整周停牌自然无 bar。读取期复权与日线一致：乘 `adj_factor/latest` 为前复权，乘 `adj_factor` 为后复权（`indicators/adjust.py`）。
+- **外键表文件**：`backend/app/models/kline.py`
+
+### 3.18 stock_monthly_klines
+
+**用途**：个股月线。结构与存储口径与 3.17 完全一致（`trade_date` 为月内最后一个有成交的交易日），仅聚合粒度不同（自然月）。
+**追溯**：FR-DATA-001、FR-DATA-009。
+
+列定义同 3.17（列名/类型/可空/默认逐列相同，`trade_date` 语义替换为"月内最后有成交日"）。
+
+- **主键**：`id`；**唯一键**：`uq_stock_date (stock_id, trade_date)`；**二级索引**：`stock_id`
+- **外键表文件**：`backend/app/models/kline.py`
+
 
 ---
 
@@ -484,7 +521,7 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 ### 4.4 软删除：无
 
-全部 16 张表均无 `is_deleted`/`deleted_at` 之类软删除列，删除均为物理删除：
+全部 18 张表均无 `is_deleted`/`deleted_at` 之类软删除列，删除均为物理删除：
 
 - 行情/指标数据可从数据源随时重灌，删除不损失不可再生信息；
 - 元信息与日线、run 与 states 均为 CASCADE 级联删除，父子同删不留孤儿；
@@ -536,15 +573,16 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 | 表 | 行数估算 | 体积量级 |
 |----|---------|---------|
-| 四张元信息表 + instruments | ≤ 700（33 + 300 + 字典） | < 1 MB |
-| 四张日线表（仅固定池） | 33 × 2 500 ≈ 8 万 | < 20 MB |
-| 四张日线表（含全部 300 成分股） | ≈ 76 万 | 100–200 MB |
-| indicator_values | ≤ 68 万 × 复权桶数（当前 1–2 桶：ETF=forward、指数=none；若未来同标的存多口径则成倍增长） | 100–300 MB |
+| 四张元信息表 + instruments | ≤ 7,000（5,830 全市场个股 + 33 固定池 + 字典） | < 1 MB |
+| `stock_daily_klines`（2026-09-23 全市场初始化后） | **14,461,349**（5,830 只 × 2010-2026，含停牌行） | **≈ 3–4 GB**（含索引） |
+| `stock_weekly_klines` / `stock_monthly_klines` | 297.9 万 / 70.9 万 | 合计 ≈ 0.5–1 GB |
+| `index_daily_klines` / `etf_daily_klines` / `fund_daily_klines` | 33 × 2 500 ≈ 8 万 | < 20 MB |
+| indicator_values | ≤ 68 万 × 复权桶数（当前 1–2 桶：ETF=forward、指数=none；若未来同标的存多口径则成倍增长；个股 5,830 只全量回填将再增数百万行） | 100–300 MB（未含个股回填） |
 | regime_runs | 每次训练 +1~2 行 | 可忽略 |
 | regime_states | 每次全量重训 ≈ 2 市场 × 2 500 行 ≈ 5 000 行 | ≈ 5–10 MB/次（JSON 快照放大） |
 | import_errors | 与失败标的数同阶（数百/年） | 可忽略 |
 
-结论：即使纳入全部沪深300成分股，总体量仍在 **GB 以下**，单实例 RDS MySQL 无需分区/分表；性能设计重点在索引与查询路径而非容量。
+结论：2026-09-23 全市场个股行情初始化后，总体量从"GB 以下"升至 **≈ 5 GB**（binlog 放大另计）。单实例 RDS MySQL 仍无需分区/分表（16.7 年全历史单表 < 1,500 万行），性能设计重点保持在索引与查询路径；后续增量按每日 +5,830 行的速度线性增长（约 +1 GB/年），需关注 binlog/磁盘的水位。
 
 ### 5.3 精度即容量：DECIMAL 选型
 
@@ -612,6 +650,7 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 | 日期 | 说明 |
 |------|------|
+| 2026-09-23 | **全市场个股行情初始化**：表数 16 → 18（新增 §3.17 `stock_weekly_klines`、§3.18 `stock_monthly_klines`）；§3.3 `stock_daily_klines` 新增 `pre_close`（交易所口径昨收/除权参考价）与 `status`（trade/suspend/XD/XR/DR/N）两列，`volume` 单位修正为**股**（原文档误记"手"）。数据源 `data/all_stocks_daily.parquet`（5,830 只含退市股/北交所，2010-01-04 ~ 2026-09-10，14,461,349 行），经 `backend/scripts/import_stocks_from_parquet.py` ODKU 幂等导入；周/月线由日线按**期末因子归一**口径物化（`services/data/aggregation.py`，跨除权周期线复权与日线重采样严格一致，见 3.17）。§2.1 ER 增两组外键、§2.2 表分组增"行情·周期线"、§5.2 容量结论更新为 ≈5 GB。迁移 `28ee5b91dc68`。前/后复权仍为查询期动态计算（4.3），未物化。 |
 | 2026-09-22（晚，第二轮） | **设计缺陷修复四项**：① §3.11 `indicator_values` 新增 `adjust_mode VARCHAR(8) NOT NULL` 并入唯一键（→ `uq_indicator_asset_date (asset_type, code, adjust_mode, trade_date)`），消除"K 线按请求复权、指标读缓存不区分口径"的不一致；§4.3 同步改写。② §3.14 `import_errors` 重试语义修正：`retried_at` 仅重试成功时回写、失败保持 NULL，且同 `(asset_type, code)` 待重试记录去重更新而非插新行。③ §4.6 补记双时钟（DB 服务器时区 vs naive UTC）技术债。④ 导入/训练后台任务防重入（API 层语义，详见 api-design §4.2/§4.4）。存量 RDS 由 `backend/scripts/migrate_indicator_adjust_mode.py` 幂等迁移。 |
 | 2026-09-22（晚） | **RDS 实况核对**：直连 stockdb 逐表比对 `SHOW CREATE TABLE`（MySQL 8.0.36）。列/类型/可空/唯一键/外键/索引与 ORM 全部一致；修正三处文档与实况不符：§4.5 字符集由"utf8mb4"更正为实况 utf8mb3（成因：连接串未带 charset + 模型未声明 mysql_charset）；§3.15 补录 `invitations` 两个手建外键索引（`created_by`/`used_by`，ORM 未声明 index）；§7 切除 `user_identities` 幽灵条目。见 6.3。 |
 | 2026-09-22（早） | 用户功能第二轮：`users` 新增 `email`/`nickname` 资料列（`email` UNIQUE 可空，允许多 NULL）。**注**：同批曾计划新增 `user_identities` 微信身份表与 `wechat_login_enabled` 键，但微信扫码登录已于同日整体撤下（见 api-design v2.3 与 plans/archive/2026-09-22-001），该表与键**均未落地**——正文无 §3.17，RDS 亦无 `user_identities` 表，表数维持 16。 |

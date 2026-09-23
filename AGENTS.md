@@ -39,7 +39,7 @@ memory/           # Agent 本地记忆（不入 git）
 
 ## 数据库
 
-16 张表：users, invitations, system_settings, stocks, stock_daily_klines, indices, index_daily_klines, etfs, etf_daily_klines, funds, fund_daily_klines, instruments, indicator_values, regime_runs, regime_states, import_errors
+18 张表：users, invitations, system_settings, stocks, stock_daily_klines, stock_weekly_klines, stock_monthly_klines, indices, index_daily_klines, etfs, etf_daily_klines, funds, fund_daily_klines, instruments, indicator_values, regime_runs, regime_states, import_errors
 
 详见 [`docs/database-design.md`](docs/database-design.md)。
 
@@ -59,6 +59,7 @@ memory/           # Agent 本地记忆（不入 git）
 - `scripts/run_regime.py` — 触发状态训练
 - `scripts/backfill_indicators.py` — 回填 indicator_values（按资产类型口径）
 - `scripts/fix_etf_history.py` — 重新导入 ETF 历史
+- `scripts/import_stocks_from_parquet.py` — 全市场个股行情一次性初始化（parquet → 日线 + 周/月线，幂等，runbook 见脚本 docstring）
 - `scripts/migrate_user_management.py` — 一次性迁移（users.role + 用户管理新表）
 - `scripts/migrate_indicator_adjust_mode.py` — 一次性迁移（indicator_values 补 adjust_mode 列 + 重建唯一键）
 - **schema 变更已统一走 Alembic**（2026-09-23）：`uv run alembic revision --autogenerate -m "..."` → 审查 → 停服 `uv run alembic upgrade head`；存量 RDS 已 stamp head（版本账 `alembic_version` 表）
