@@ -173,7 +173,7 @@ erDiagram
 
 - **主键**：`(stock_id, trade_date)`（业务键直做主键）——2026-09-23 分区改造时移除自增代理键 `id`（全仓库无代码引用；MySQL 分区表要求所有唯一键包含分区键，业务键本就唯一，无需代理键）
 - **分区**：按年 RANGE（`p_early` 1990 开市前守卫 + `p1990`~`p2099` 按年全量预建 + `p_max` 2099 后守卫，存量与未来年份逐年落位、越界脏数据兜底而非报错），迁移 `f309eff12ca0`；当前查询全走 PK 索引点查，分区为未来分钟线/亿级数据预留（取舍记录见迁移 docstring）
-- **二级索引**：无（PK 最左前缀覆盖 `stock_id` 等值查询，原冗余索引已删）
+- **二级索引**：`ix_trade_date`——分区表不支持全局二级索引，该局部索引配合分区裁剪支撑全市场截面查询（选股器/市场状态特征：`WHERE trade_date` 无 `stock_id` 时避免分区全扫）
 - **关联**：`stock_id → stocks.id`（CASCADE）
 - **外键表文件**：`backend/app/models/kline.py`
 
@@ -451,9 +451,8 @@ erDiagram
 
 | 列名 | 类型 | 可空 | 默认 | 说明 |
 |------|------|------|------|------|
-| id | INT AUTO_INCREMENT | 否 | — | 主键 |
-| stock_id | INT | 否 | — | 外键 → `stocks.id`，`ON DELETE CASCADE`，有索引 |
-| trade_date | DATE | 否 | — | **周内最后一个有成交的交易日**（非日历周五；跨年周归其周五所在周） |
+| stock_id | INT | 否 | — | 主键之一；外键 → `stocks.id`，`ON DELETE CASCADE` |
+| trade_date | DATE | 否 | — | 主键之一；**周内最后一个有成交的交易日**（非日历周五；跨年周归其周五所在周） |
 | open | DECIMAL(12,3) | 否 | — | 周内首个有成交日的开盘价 × 期末因子归一比 |
 | close | DECIMAL(12,3) | 否 | — | 周内最后有成交日的收盘价（归一比为 1，即真实未复权价） |
 | high | DECIMAL(12,3) | 否 | — | 归一后周最高价 |
@@ -462,13 +461,13 @@ erDiagram
 | amount | DECIMAL(20,3) | 是 | NULL | 周成交额合计（元，同价格口径缩放） |
 | adj_factor | DECIMAL(12,6) | 是 | NULL | 周内最后有成交日的累计复权因子（归一锚点） |
 
-- **主键**：`id`；**唯一键**：`uq_stock_date (stock_id, trade_date)`；**二级索引**：`stock_id`
+- **主键**：`(stock_id, trade_date)` 业务键（与日线同构，无代理 id；量级小不分区）；**二级索引**：`trade_date`（截面查询）
 - **存储口径（重要）**：OHLC/amount 为**期末因子归一 raw**——聚合前组内每行价格先乘 `adj_factor_day / 周末 adj_factor`，使"周线复权 == 日线逐日复权后重采样"严格成立（否则跨除权周的周 open 与 close 不连续）。还原真实未复权价 = 存储值 ÷ 归一比（归一比可由日线 `adj_factor` 重算，信息不丢）。停牌行（volume=0）不参与聚合，整周停牌自然无 bar。读取期复权与日线一致：乘 `adj_factor/latest` 为前复权，乘 `adj_factor` 为后复权（`indicators/adjust.py`）。
 - **外键表文件**：`backend/app/models/kline.py`
 
 ### 3.18 stock_monthly_klines
 
-**用途**：个股月线。结构与存储口径与 3.17 完全一致（`trade_date` 为月内最后一个有成交的交易日），仅聚合粒度不同（自然月）。
+**用途**：个股月线。结构与存储口径与 3.17 完全一致（`trade_date` 为月内最后一个有成交的交易日），仅聚合粒度不同（自然月）；主键同为业务键 `(stock_id, trade_date)`。
 **追溯**：FR-DATA-001、FR-DATA-009。
 
 列定义同 3.17（列名/类型/可空/默认逐列相同，`trade_date` 语义替换为"月内最后有成交日"）。

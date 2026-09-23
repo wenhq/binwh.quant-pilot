@@ -3,7 +3,9 @@
 - 分区键 trade_date。MySQL 分区表要求所有唯一键包含分区列 → 主键改为业务键
   (stock_id, trade_date)（uq_stock_date 同列, 由主键顶替）; 自增代理键 id 移除
   （全仓库无代码引用, 时序行情的天然主键即业务键, 模型已同步）。
-- ix_stock_daily_klines_stock_id 被 PK 最左前缀覆盖, 一并删除（14M 行表省一个冗余索引）。
+- ix_stock_daily_klines_stock_id 被 PK 最左前缀覆盖, 一并删除（14M 行表省一个冗余索引）;
+  新增 ix_trade_date 局部索引（分区表不支持全局二级索引, 配合分区裁剪支撑全市场截面查询,
+  如选股器/市场状态特征: WHERE trade_date 无 stock_id 时避免分区全扫）。
 - 分区布局: p_early(1990 开市前守卫) + p1990..p2099 按年全量预建（存量与未来
   年份一律逐年落位）+ p_max(2099 后守卫, 兜住越界脏数据而非报错丢失写入）。
   A 股 1990-12-19 开市, p1990 覆盖首个交易年。
@@ -41,6 +43,7 @@ def upgrade() -> None:
         "  DROP KEY ix_stock_daily_klines_stock_id,\n"
         "  DROP COLUMN id,\n"
         "  ADD PRIMARY KEY (stock_id, trade_date),\n"
+        "  ADD KEY ix_trade_date (trade_date),\n"
         "  PARTITION BY RANGE COLUMNS (trade_date) (\n  "
         + ",\n  ".join(parts)
         + "\n)"

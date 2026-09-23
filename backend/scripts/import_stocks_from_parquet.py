@@ -53,6 +53,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 
 from app.database import AsyncSessionLocal, init_db
+from app.models import Instrument
 from app.models.kline import StockDailyKline, StockMonthlyKline, StockWeeklyKline
 from app.models.stock import Stock
 from app.services.data.aggregation import aggregate_periods
@@ -140,6 +141,15 @@ async def phase_stocks(parquet: Path, with_names: bool) -> dict[str, int]:
             stmt = mysql_insert(Stock.__table__).values(records[i:i + 1000])
             # 只更新 market; name 不覆盖（保留存量已知名称）
             stmt = stmt.on_duplicate_key_update(market=stmt.inserted.market)
+            await session.execute(stmt)
+        # 同步写 instruments 全局代码目录（跨资产类型分发的目录, 缺失会让按 code 查
+        # 类型/市场的逻辑漏掉本次 5830 只股票）; code 主键 + asset_type/market 与既有导入同口径
+        instr = [{"code": r["code"], "asset_type": "stock", "market": r["market"],
+                  "name": r.get("name")} for r in records]
+        for i in range(0, len(instr), 1000):
+            stmt = mysql_insert(Instrument.__table__).values(instr[i:i + 1000])
+            stmt = stmt.on_duplicate_key_update(
+                market=stmt.inserted.market, name=stmt.inserted.name, asset_type=stmt.inserted.asset_type)
             await session.execute(stmt)
         await session.commit()
 
