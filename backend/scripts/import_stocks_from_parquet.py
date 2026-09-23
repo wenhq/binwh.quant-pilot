@@ -56,6 +56,19 @@ PeriodCols = ("stock_id", "trade_date", "open", "high", "low", "close",
 
 DAILY_STMT_ROWS = 5_000    # 单条 ODKU 语句行数（max_allowed_packet 友好）
 DAILY_COMMIT_ROWS = 50_000  # 事务粒度（undo log 友好）
+PERIOD_CHUNK_TICKERS = 500  # 周月线按 ticker 分块聚合（内存峰值控制）
+
+
+def apply_unit_conversion(df: pd.DataFrame) -> pd.DataFrame:
+    """parquet 原始单位 → 库内口径: volume 手→股(×100), amount 千元→元(×1000).
+
+    日线(_transform_daily)与周月线(phase_periods)两条路径都必须经过本换算——
+    aggregation.py 的输入契约是"股/元, 与库内一致"。
+    """
+    df = df.copy()
+    df["volume"] = df["volume"] * 100
+    df["amount"] = df["amount"] * 1000
+    return df
 
 
 # ----- 公共 -----
@@ -200,6 +213,7 @@ async def _write_periods(df: pd.DataFrame, ticker_map: dict[str, int], table) ->
 async def phase_periods(parquet: Path, ticker_map: dict[str, int]) -> tuple[int, int]:
     usecols = ["ticker", "date", "open", "high", "low", "close", "volume", "amount", "adjfactor"]
     df = pd.read_parquet(parquet, columns=usecols).rename(columns={"adjfactor": "adj_factor"})
+    df = apply_unit_conversion(df)  # 手/千元 → 股/元, 契约与 aggregation/库内一致
     n_w = await _write_periods(aggregate_periods(df, "W"), ticker_map, StockWeeklyKline)
     logger.info("周线完成: %d 行", n_w)
     n_m = await _write_periods(aggregate_periods(df, "M"), ticker_map, StockMonthlyKline)

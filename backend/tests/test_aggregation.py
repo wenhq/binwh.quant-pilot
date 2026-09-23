@@ -108,3 +108,38 @@ def test_cross_year_week_belongs_to_friday_week():
     ])
     out = aggregate_periods(df, "W")
     assert list(out["trade_date"]) == [date(2023, 12, 29), date(2024, 1, 2)]
+
+
+def test_missing_required_column_raises():
+    df = _daily([("000001.SZ", "2024-01-02", 10.0, 10.5, 9.8, 10.2, 100, 1000.0, 1.0)])
+    with pytest.raises(ValueError, match="缺少必需列"):
+        aggregate_periods(df.drop(columns=["adj_factor"]), "W")
+    with pytest.raises(ValueError, match="缺少必需列"):
+        aggregate_periods(df.drop(columns=["volume"]), "M")
+
+
+def test_nan_adj_factor_raises_instead_of_silent_pollution():
+    # 因子缺失若静默降级会以 NaN ratio 污染 OHLC —— 必须显式失败
+    df = _daily([
+        ("000001.SZ", "2024-01-02", 10.0, 10.5, 9.8, 10.2, 100, 1000.0, 1.0),
+        ("000001.SZ", "2024-01-03", 10.2, 10.6, 10.0, 10.4, 100, 1000.0, float("nan")),
+    ])
+    with pytest.raises(ValueError, match="adj_factor 含 NaN"):
+        aggregate_periods(df, "W")
+
+
+def test_unit_conversion_contract():
+    """U1 回归: apply_unit_conversion 手/千元 → 股/元, aggregation 输出保持库内口径."""
+    from scripts.import_stocks_from_parquet import apply_unit_conversion
+
+    df = _daily([
+        ("000001.SZ", "2024-01-02", 10.0, 10.5, 9.8, 10.2, 241922.76, 580249.4715, 1.0),
+        ("000001.SZ", "2024-01-03", 10.2, 10.6, 10.0, 10.4, 121881.14, 162229.7839, 1.0),
+    ])
+    converted = apply_unit_conversion(df)
+    # 精确整数: 手×100 无舍入漂移
+    assert converted["volume"].tolist() == [24192276.0, 12188114.0]
+    assert converted["amount"].tolist() == [580249471.5, 162229783.9]
+    out = aggregate_periods(converted, "W")
+    assert out.iloc[0]["volume"] == 24192276.0 + 12188114.0
+    assert out.iloc[0]["amount"] == pytest.approx(580249471.5 + 162229783.9)

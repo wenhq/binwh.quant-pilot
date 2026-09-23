@@ -31,11 +31,19 @@ def aggregate_periods(df: pd.DataFrame, freq: str, *, group_col: str = "ticker")
     """
     if freq not in _PERIOD_RULE:
         raise ValueError(f"freq must be one of {sorted(_PERIOD_RULE)}, got {freq!r}")
+    required = [group_col, "date", "open", "high", "low", "close", "volume", "amount", "adj_factor"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"aggregate_periods: 输入缺少必需列 {missing}（契约见模块 docstring）")
     df = df[df["volume"] > 0].copy()
     if df.empty:
         return pd.DataFrame(
             columns=[group_col, "trade_date", "open", "high", "low", "close", "volume", "amount", "adj_factor"]
         )
+    # 因子缺失会以 NaN ratio 静默污染 OHLC（first/last 跳空、amount 漏加）——显式失败优于静默污染
+    if df["adj_factor"].isna().any():
+        bad = df.loc[df["adj_factor"].isna(), group_col].unique()[:5]
+        raise ValueError(f"aggregate_periods: adj_factor 含 NaN, 例: {list(bad)}")
 
     df["date"] = pd.to_datetime(df["date"])
     # first/last 依赖组内日期升序，mergesort 保持稳定
