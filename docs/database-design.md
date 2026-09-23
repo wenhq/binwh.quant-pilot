@@ -583,13 +583,15 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 3. **写入路径核实**：`services/data/importer.py`（ODKU 批量 upsert、instruments upsert）、`services/scheduler.py`（每日同步 upsert、indicator_values 先删后插）、`services/market_regime/persist.py`（run/states 写入）逐一确认，修正旧文档"regime 表未写入"的过时表述；
 4. **迁移体系核实**：`backend/alembic/` 仅有空 `__init__.py`，仓库无 `alembic.ini`/`env.py`/`versions/`；`alembic==1.13.3` 虽在 requirements 中，但迁移体系未初始化。
 
-### 6.2 无迁移体系的现状与风险
+### 6.2 迁移体系现状（2026-09-23 Alembic 正式化）
 
-现状：schema 完全由 `init_db()` → `Base.metadata.create_all` 在应用启动时直建（`main.py` lifespan）。新增表随启动自动创建；**已有表的结构变更**仍无自动机制——用户管理功能（2026-09-21）为 `users.role` 提供了一次性幂等脚本 `backend/scripts/migrate_user_management.py`（create_all 同步新表 + 缺列时 `ALTER TABLE users ADD COLUMN role ...` 并回填存量用户为 admin），部署顺序为先停服执行脚本、再换镜像重启（见 deployment.md §5.2）。
+现状：schema 由 `init_db()` → `Base.metadata.create_all` 在应用启动时直建（全新环境自举）；**结构变更已统一走 Alembic**（async 模板，`backend/alembic/`，连接串取自 app 配置）。基线迁移 `5c4d1caf927b` 覆盖当前 16 表全量结构；存量 RDS 已 `stamp head` 标记。此后的变更流程：`alembic revision --autogenerate -m "..."` → 人工审查迁移脚本 → 停服 `alembic upgrade head` → 部署新镜像。
 
-风险与影响（如实记录，Alembic 正式化仍未实施）：
+历史沿革：2026-09-21/22 的两次结构变更（用户管理列/表、indicator 分桶）发生在 Alembic 引入前，以一次性幂等脚本交付（`migrate_user_management.py`、`migrate_indicator_adjust_mode.py`，保留于 scripts/ 供追溯）——其效果已由基线迁移完整覆盖，两脚本不再需要在新环境执行。
 
-- `create_all` 只**创建缺失的表**，不会对已存在的表做任何变更——ORM 加列/改类型/加索引后，线上库不会自动跟上，目前依赖"每个功能自带一次性脚本"的人工纪律；
+残余风险（如实记录）：
+
+- `create_all` 为全新环境自举而保留，与 Alembic 并存——新库 boot 后须 `alembic stamp head` 对齐版本账，否则后续 upgrade 会重复建表；
 - 命名唯一约束（`uq_*_date`）若在线上手建时遗漏，ODKU 幂等导入会退化为普通 INSERT 并产生重复数据；
 - **索引层也会漂移（2026-09-22 实测实例）**：`invitations.created_by`/`used_by` 的索引是手建的，不在 `create_all` 产物中——在干净库上重建本表会静默缺这两个索引（本表量级极小暂无影响，属低危漂移，见 3.15）；
 - 无法回溯"哪个 schema 版本对应哪次发布"，多环境（开发/RDS）间易漂移；补齐 `alembic init`（async 模板）+ autogenerate 基线仍是低成本改进项。

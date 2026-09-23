@@ -229,7 +229,7 @@ cd backend && uv run python scripts/migrate_indicator_adjust_mode.py
 事实核查（以代码为准）：
 
 1. 真实的建表入口是 `backend/app/database.py::init_db()`：`from app import models` 注册全部模型后执行 `Base.metadata.create_all`；它在 **FastAPI lifespan 启动时自动调用**（`backend/app/main.py`），即 `docker compose up -d` 后 backend 首次成功启动时就完成了建表（只创建缺失的表，已有的表不动）。
-2. **alembic 当前不可用**：`backend/alembic/` 目录只有一个空的 `__init__.py`，没有 `alembic.ini`、`env.py` 和 `versions/` 迁移脚本；`alembic` 也不在 `pyproject.toml` 依赖里（历史上仅出现在已删除的 `backend/requirements.txt` 中；镜像构建走 pyproject → tomllib 路线，`.dockerignore` 还显式排除了 `alembic/`）。因此在服务器上、镜像内、本地 venv 里执行 `alembic upgrade head` 都会失败，不要尝试。存量结构变更走"每个功能自带一次性脚本"（当前唯一一例：`scripts/migrate_user_management.py`）。
+2. **alembic 已于 2026-09-23 正式化**：`backend/alembic/` 含 async 模板 env.py（连接串取自 app 配置）与基线迁移 `alembic/versions/5c4d1caf927b_baseline_full_schema_16_tables.py`；`alembic` 已在 `pyproject.toml` 依赖。存量 RDS 已 `stamp head`。此后结构变更：本地 `uv run alembic revision --autogenerate -m "..."` → 审查脚本 → 停服 `uv run alembic upgrade head` → 换镜像。`.dockerignore` 仍排除 `alembic/`（迁移从本地开发机执行，见 3.3）。
 3. 如需在启动 backend 之前**手动预建 schema**（例如想提前确认 RDS 账号具备建表权限），在本地开发机上执行迁移脚本或（全新库时）：
 
 ```bash

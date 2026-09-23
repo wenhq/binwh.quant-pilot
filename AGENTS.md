@@ -61,6 +61,7 @@ memory/           # Agent 本地记忆（不入 git）
 - `scripts/fix_etf_history.py` — 重新导入 ETF 历史
 - `scripts/migrate_user_management.py` — 一次性迁移（users.role + 用户管理新表）
 - `scripts/migrate_indicator_adjust_mode.py` — 一次性迁移（indicator_values 补 adjust_mode 列 + 重建唯一键）
+- **schema 变更已统一走 Alembic**（2026-09-23）：`uv run alembic revision --autogenerate -m "..."` → 审查 → 停服 `uv run alembic upgrade head`；存量 RDS 已 stamp head（版本账 `alembic_version` 表）
 
 ## 测试
 
