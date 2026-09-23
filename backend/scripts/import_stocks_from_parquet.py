@@ -15,7 +15,22 @@ Runbook（停服窗口执行, 避开调度器 15:05 同步）:
     uv run python -m scripts.import_stocks_from_parquet --phase validate
 
 - 幂等: 全部写入走 INSERT ... ON DUPLICATE KEY UPDATE（uq_stock_date）, 中断后重跑同 phase 即可。
-- 容量: 日线 ~3-4GB + 周月线 ~1GB + binlog 放大, RDS 预留 ≥15GB。
+- 容量: 日线 ~3-4GB + 周月线 ~1GB + binlog 放大, RDS 预留 ≥15GB; 导入前记录基线:
+    SELECT COUNT(*) FROM stock_daily_klines;   -- 存量 ~45.5 万(109 只沪深300, 股/元口径)
+  全量校验完成后此数应变为 ~1490 万。
+- 前置条件: 若在 U1 修复（2026-09-23）之前执行过 periods, 须重跑 --phase periods
+  （ODKU 覆盖即修复当时的单位错误）。
+
+⚠ 停服/旧路径警告（初始化后生效）:
+- scheduler 每日同步只写 etf/index 表, 与本脚本无表级冲突; 停服窗口的真正目的是
+  挡住两条旧口径个股写路径与 ODKU 竞争, 避免半导入状态下被读到不一致数据。
+- 初始化之后, 在个股增量同步方案落地前, **不要**对个股使用以下旧路径:
+  * POST /data/sync/{code} — akshare 源 volume 单位是手（违反库内股规范）, 且
+    session.merge 会把该股已导入区间的 adj_factor 显式覆盖回 NULL、撞 uq_stock_date 报错;
+  * POST /data/import/batch（run_import） — 同样不产 pre_close/status/adj_factor,
+    会用 NULL 因子覆盖 K 线, 导致前复权静默失效。
+  （存量 45.5 万行的 adj_factor 全 NULL 即旧路径历史行为所致, 本次导入会覆盖修复。）
+
 - 回滚:
     DELETE FROM stock_weekly_klines;
     DELETE FROM stock_monthly_klines;

@@ -592,6 +592,15 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 | etf_daily_klines | DECIMAL(14,6) | DECIMAL(22,6) | 低净值债券/货币 ETF 需 6 位小数表达 |
 | fund_daily_klines | DECIMAL(12,4)（净值） | — | 公募净值惯例 4 位小数 |
 
+### 5.3a 单位规范（库级约定，2026-09-23 确立）
+
+**volume 一律为股、amount 一律为元**——所有资产类（stock/index/etf）、所有数据源入口（初始化导入、多源 registry、未来增量同步）写入前必须换算到该口径，禁止在表内混用"手/千元"等源生单位：
+
+- 各源换算责任：parquet 初始化源 volume 手×100、amount 千元×1000（`scripts/import_stocks_from_parquet.py: apply_unit_conversion`）；akshare 东财/腾讯源 volume 手×100；baostock 源原生即股/元；未来新数据源接入时先核实源单位再入库。
+- 存量实测（2026-09-23 核对）：45.5 万行（109 只沪深300）已为股/元口径（`amount/volume ≈ close` 全库成立），无需迁移。
+- 校验锚点：`amount / volume` 应落在该标的股价量级内——若出现 <1 的比值即为混入手口径的污染信号。
+- 周/月线表（3.17/3.18）同口径：volume 股（不缩放）、amount 元（随价格口径缩放）。
+
 ### 5.4 regime_states 的增长形态（需要关注的一张表）
 
 `regime_states` 不是"逐日 +1"式增长：每次训练一次性写入**整个训练窗口**的逐日状态，且历史 run 的 states 默认保留（可追溯 FR-REGIME-004/005）。因此增长正比于 **训练次数 × 窗口长度**：若每天对 A/HK 两市场各重训一次，年增 ≈ 2 × 2 500 × 250 ≈ 125 万行、GB 级 JSON 快照。控制手段：`features_snapshot` 按需写入（可 NULL）；旧 run 可整体删除（CASCADE 随 run 删 states）；按市场查询接口只读最新 run，读路径不受历史膨胀影响。
