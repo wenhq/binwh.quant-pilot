@@ -9,7 +9,9 @@ from app.database import Base
 class StockDailyKline(Base):
     """股票日线事实表。主键即业务键 (stock_id, trade_date)，无代理自增 id：
     MySQL 按年分区要求所有唯一键包含分区键（2026-09-23 分区改造），且时序行情的
-    天然主键本就是业务键——全仓库无代码引用旧 id 列，随分区改造一并移除。"""
+    天然主键本就是业务键——全仓库无代码引用旧 id 列，随分区改造一并移除。
+    分区布局（迁移 f309eff12ca0）: p_early(1990 开市前守卫) + p1990..p2099 按年
+    全量预建 + p_max(2099 后守卫)。"""
 
     __tablename__ = "stock_daily_klines"
 

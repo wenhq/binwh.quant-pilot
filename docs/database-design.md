@@ -172,7 +172,7 @@ erDiagram
 | status | VARCHAR(16) | 是 | NULL | 当日事件标记：`trade` / `suspend` / `XD` / `XR` / `DR` / `N`（上市首日）；停牌行照常入库（close=preclose、volume=0）；2026-09-23 新增 |
 
 - **主键**：`(stock_id, trade_date)`（业务键直做主键）——2026-09-23 分区改造时移除自增代理键 `id`（全仓库无代码引用；MySQL 分区表要求所有唯一键包含分区键，业务键本就唯一，无需代理键）
-- **分区**：按年 RANGE（`p_early` 2000 前防护 + `p2000`~`p2099` 按年全量预建，存量与未来年份逐年落位、无 pmax 兜底），迁移 `f309eff12ca0`；当前查询全走 PK 索引点查，分区为未来分钟线/亿级数据预留（取舍记录见迁移 docstring）
+- **分区**：按年 RANGE（`p_early` 1990 开市前守卫 + `p1990`~`p2099` 按年全量预建 + `p_max` 2099 后守卫，存量与未来年份逐年落位、越界脏数据兜底而非报错），迁移 `f309eff12ca0`；当前查询全走 PK 索引点查，分区为未来分钟线/亿级数据预留（取舍记录见迁移 docstring）
 - **二级索引**：无（PK 最左前缀覆盖 `stock_id` 等值查询，原冗余索引已删）
 - **关联**：`stock_id → stocks.id`（CASCADE）
 - **外键表文件**：`backend/app/models/kline.py`
