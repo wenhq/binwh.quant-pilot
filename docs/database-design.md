@@ -159,9 +159,8 @@ erDiagram
 
 | 列名 | 类型 | 可空 | 默认 | 说明 |
 |------|------|------|------|------|
-| id | INT AUTO_INCREMENT | 否 | — | 主键 |
-| stock_id | INT | 否 | — | 外键 → `stocks.id`，`ON DELETE CASCADE`，有索引 |
-| trade_date | DATE | 否 | — | 交易日期 |
+| stock_id | INT | 否 | — | 主键之一；外键 → `stocks.id`，`ON DELETE CASCADE` |
+| trade_date | DATE | 否 | — | 主键之一；交易日期；**分区键**（按年 RANGE 分区） |
 | open | DECIMAL(12,3) | 否 | — | 开盘价（不复权原始价） |
 | close | DECIMAL(12,3) | 否 | — | 收盘价（不复权原始价） |
 | high | DECIMAL(12,3) | 否 | — | 最高价（不复权原始价） |
@@ -172,9 +171,9 @@ erDiagram
 | pre_close | DECIMAL(12,3) | 是 | NULL | 交易所口径昨收（除权日为**除权参考价**，不可由 OHLC 推导，故落库）；2026-09-23 新增 |
 | status | VARCHAR(16) | 是 | NULL | 当日事件标记：`trade` / `suspend` / `XD` / `XR` / `DR` / `N`（上市首日）；停牌行照常入库（close=preclose、volume=0）；2026-09-23 新增 |
 
-- **主键**：`id`
-- **唯一键**：`uq_stock_date (stock_id, trade_date)` —— 幂等导入（`ON DUPLICATE KEY UPDATE`）的冲突判定键
-- **二级索引**：`stock_id`（外键索引）
+- **主键**：`(stock_id, trade_date)`（业务键直做主键）——2026-09-23 分区改造时移除自增代理键 `id`（全仓库无代码引用；MySQL 分区表要求所有唯一键包含分区键，业务键本就唯一，无需代理键）
+- **分区**：按年 RANGE（`p_early` 2000 前防护 + `p2000`~`p2099` 按年全量预建，存量与未来年份逐年落位、无 pmax 兜底），迁移 `f309eff12ca0`；当前查询全走 PK 索引点查，分区为未来分钟线/亿级数据预留（取舍记录见迁移 docstring）
+- **二级索引**：无（PK 最左前缀覆盖 `stock_id` 等值查询，原冗余索引已删）
 - **关联**：`stock_id → stocks.id`（CASCADE）
 - **外键表文件**：`backend/app/models/kline.py`
 
@@ -582,7 +581,7 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 | regime_states | 每次全量重训 ≈ 2 市场 × 2 500 行 ≈ 5 000 行 | ≈ 5–10 MB/次（JSON 快照放大） |
 | import_errors | 与失败标的数同阶（数百/年） | 可忽略 |
 
-结论：2026-09-23 全市场个股行情初始化后，总体量从"GB 以下"升至 **≈ 5 GB**（binlog 放大另计）。单实例 RDS MySQL 仍无需分区/分表（16.7 年全历史单表 < 1,500 万行），性能设计重点保持在索引与查询路径；后续增量按每日 +5,830 行的速度线性增长（约 +1 GB/年），需关注 binlog/磁盘的水位。
+结论：2026-09-23 全市场个股行情初始化后，总体量从"GB 以下"升至 **≈ 5 GB**（binlog 放大另计）。`stock_daily_klines` 按年 RANGE 分区（`f309eff12ca0`）——决策依据：并非当前查询需要（全走 PK 索引点查），而是为分钟线/亿级数据预留结构；周月线表量级小不分。单实例 RDS MySQL 无需应用层分表；后续增量按每日 +5,830 行线性增长（约 +1 GB/年），需关注 binlog/磁盘的水位。
 
 ### 5.3 精度即容量：DECIMAL 选型
 
@@ -659,7 +658,8 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 | 日期 | 说明 |
 |------|------|
-| 2026-09-23 | **全市场个股行情初始化**：表数 16 → 18（新增 §3.17 `stock_weekly_klines`、§3.18 `stock_monthly_klines`）；§3.3 `stock_daily_klines` 新增 `pre_close`（交易所口径昨收/除权参考价）与 `status`（trade/suspend/XD/XR/DR/N）两列，`volume` 单位修正为**股**（原文档误记"手"）。数据源 `data/all_stocks_daily.parquet`（5,830 只含退市股/北交所，2010-01-04 ~ 2026-09-10，14,461,349 行），经 `backend/scripts/import_stocks_from_parquet.py` ODKU 幂等导入；周/月线由日线按**期末因子归一**口径物化（`services/data/aggregation.py`，跨除权周期线复权与日线重采样严格一致，见 3.17）。§2.1 ER 增两组外键、§2.2 表分组增"行情·周期线"、§5.2 容量结论更新为 ≈5 GB。迁移 `28ee5b91dc68`。前/后复权仍为查询期动态计算（4.3），未物化。 |
+| 2026-09-23（分区改造） | **`stock_daily_klines` 按年 RANGE 分区**（决策: 先分区再导入全市场数据）：主键改为业务键 `(stock_id, trade_date)`——MySQL 分区表要求所有唯一键含分区键，自增代理键 `id` 全仓库无引用随改造移除（§3.3 同步改写）；冗余索引 `ix_stock_daily_klines_stock_id` 删除（PK 最左前缀覆盖）；分区布局 `p_early` + `p2000`~`p2099` 按年全量预建（存量与未来逐年落位，无 pmax 兜底）。已知取舍（当前查询全走 PK 点查、分区不提速；recalc 单股全历史跨分区略慢；全新环境 create_all 不带分区以迁移为准）见迁移 `f309eff12ca0` docstring。周/月线表量级小不分。 |
+| 2026-09-23 | **全市场个股行情初始化**：表数 16 → 18（新增 §3.17 `stock_weekly_klines`、§3.18 `stock_monthly_klines`）；§3.3 `stock_daily_klines` 新增 `pre_close`（交易所口径昨收/除权参考价）与 `status`（trade/suspend/XD/XR/DR/N）两列，`volume` 单位修正为**股**（原文档误记"手"）。数据源 `data/all_stocks_daily.parquet`（5,830 只含退市股/北交所，2010-01-04 ~ 2026-09-10，14,461,349 行），经 `backend/scripts/import_stocks_from_parquet.py` ODKU 幂等导入；周/月线由日线按**期末因子归一**口径物化（`services/data/aggregation.py`，跨除权周期线复权与日线重采样严格一致，见 3.17）。§2.1 ER 增两组外键、§2.2 表分组增"行情·周期线"、§5.2 容量结论更新为 ≈5 GB、新增 §5.3a 单位规范（volume=股/amount=元 库级约定）。迁移 `28ee5b91dc68`。前/后复权仍为查询期动态计算（4.3），未物化。 |
 | 2026-09-22（晚，第二轮） | **设计缺陷修复四项**：① §3.11 `indicator_values` 新增 `adjust_mode VARCHAR(8) NOT NULL` 并入唯一键（→ `uq_indicator_asset_date (asset_type, code, adjust_mode, trade_date)`），消除"K 线按请求复权、指标读缓存不区分口径"的不一致；§4.3 同步改写。② §3.14 `import_errors` 重试语义修正：`retried_at` 仅重试成功时回写、失败保持 NULL，且同 `(asset_type, code)` 待重试记录去重更新而非插新行。③ §4.6 补记双时钟（DB 服务器时区 vs naive UTC）技术债。④ 导入/训练后台任务防重入（API 层语义，详见 api-design §4.2/§4.4）。存量 RDS 由 `backend/scripts/migrate_indicator_adjust_mode.py` 幂等迁移。 |
 | 2026-09-22（晚） | **RDS 实况核对**：直连 stockdb 逐表比对 `SHOW CREATE TABLE`（MySQL 8.0.36）。列/类型/可空/唯一键/外键/索引与 ORM 全部一致；修正三处文档与实况不符：§4.5 字符集由"utf8mb4"更正为实况 utf8mb3（成因：连接串未带 charset + 模型未声明 mysql_charset）；§3.15 补录 `invitations` 两个手建外键索引（`created_by`/`used_by`，ORM 未声明 index）；§7 切除 `user_identities` 幽灵条目。见 6.3。 |
 | 2026-09-22（早） | 用户功能第二轮：`users` 新增 `email`/`nickname` 资料列（`email` UNIQUE 可空，允许多 NULL）。**注**：同批曾计划新增 `user_identities` 微信身份表与 `wechat_login_enabled` 键，但微信扫码登录已于同日整体撤下（见 api-design v2.3 与 plans/archive/2026-09-22-001），该表与键**均未落地**——正文无 §3.17，RDS 亦无 `user_identities` 表，表数维持 16。 |

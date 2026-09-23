@@ -7,16 +7,16 @@ from app.database import Base
 
 
 class StockDailyKline(Base):
-    __tablename__ = "stock_daily_klines"
-    __table_args__ = (
-        UniqueConstraint("stock_id", "trade_date", name="uq_stock_date"),
-    )
+    """股票日线事实表。主键即业务键 (stock_id, trade_date)，无代理自增 id：
+    MySQL 按年分区要求所有唯一键包含分区键（2026-09-23 分区改造），且时序行情的
+    天然主键本就是业务键——全仓库无代码引用旧 id 列，随分区改造一并移除。"""
 
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    __tablename__ = "stock_daily_klines"
+
     stock_id: Mapped[int] = mapped_column(
-        ForeignKey("stocks.id", ondelete="CASCADE"), nullable=False, index=True
+        ForeignKey("stocks.id", ondelete="CASCADE"), primary_key=True
     )
-    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
     open: Mapped[float] = mapped_column(Numeric(12, 3), nullable=False)
     close: Mapped[float] = mapped_column(Numeric(12, 3), nullable=False)
     high: Mapped[float] = mapped_column(Numeric(12, 3), nullable=False)

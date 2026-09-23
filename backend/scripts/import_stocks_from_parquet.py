@@ -8,7 +8,7 @@
 
 Runbook（停服窗口执行, 避开调度器 15:05 同步）:
     cd backend
-    uv run alembic upgrade head                      # 先应用迁移（加列+两张周期表）
+    uv run alembic upgrade head                      # 先应用迁移（加列+两张周期线表+日线按年分区）
     uv run python -m scripts.import_stocks_from_parquet --phase stocks
     uv run python -m scripts.import_stocks_from_parquet --phase daily    # 1~2 小时
     uv run python -m scripts.import_stocks_from_parquet --phase periods  # 3~8 分钟
