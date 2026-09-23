@@ -316,6 +316,9 @@ async def phase_validate(parquet: Path) -> bool:
     n_src = pf.metadata.num_rows
     src_tickers = pq.read_table(parquet, columns=["ticker"])["ticker"].unique().to_pylist()
     max_date = pc.max(pq.read_table(parquet, columns=["date"])["date"]).as_py().date()
+    # parquet 覆盖窗口的下界: 存量股票在窗口外的历史行（如 baostock 2000-2009）属合法
+    # 既有数据, 不应计入"本次导入是否正确"的对比——校验范围须与 parquet 覆盖窗口对齐。
+    min_date = pc.min(pq.read_table(parquet, columns=["date"])["date"]).as_py().date()
 
     full_map = await build_ticker_map()
     id_list = [full_map[t] for t in src_tickers if t in full_map]
@@ -343,6 +346,7 @@ async def phase_validate(parquet: Path) -> bool:
                 count += (await session.execute(
                     select(func.count()).select_from(StockDailyKline).where(
                         StockDailyKline.stock_id.in_(id_list[i:i + 1000]),
+                        StockDailyKline.trade_date >= min_date,
                         StockDailyKline.trade_date <= max_date)
                 )).scalar()
         report("日线行数(限定口径)", count == n_src, f"DB {count} vs parquet {n_src}")
@@ -380,7 +384,9 @@ async def phase_validate(parquet: Path) -> bool:
             sums = (await session.execute(
                 select(func.sum(StockDailyKline.volume), func.sum(StockDailyKline.amount),
                        func.max(StockDailyKline.adj_factor))
-                .where(StockDailyKline.stock_id.in_(id_list), StockDailyKline.trade_date <= max_date)
+                .where(StockDailyKline.stock_id.in_(id_list),
+                       StockDailyKline.trade_date >= min_date,
+                       StockDailyKline.trade_date <= max_date)
             )).one()
         rel_vol = abs(float(sums[0]) - src_vol) / src_vol
         rel_amt = abs(float(sums[1]) - src_amt) / src_amt
