@@ -324,7 +324,7 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `limit` | int | 100 | 无日期区间时返回最近 N 根（响应按日期升序）；给了 `start`/`end` 时仅作上限 |
+| `limit` | int | 100 | 无日期区间时返回最近 N 根（响应按日期升序）；`<= 0` 表示不限制（返回全量历史）；给了 `start`/`end` 时仅作上限 |
 | `start` | date（YYYY-MM-DD） | null | 起始日（闭区间）；与 `end` 均不给时取最近 `limit` 根 |
 | `end` | date（YYYY-MM-DD） | null | 结束日（闭区间） |
 | `period` | str | `daily` | 周期：`daily` / `weekly` / `monthly`（周月线读专用表） |

@@ -67,8 +67,9 @@ function onSearchInput(q: string) {
 }
 
 function currentParams(): StockKlineParams {
-  const limit = windowBars.value > 0 ? windowBars.value : undefined
-  return { period: period.value, adjust_mode: adjustMode.value, limit }
+  // 全部历史档位传 0(后端约定 limit<=0 为不限制)。不能省略 limit: 路由层有
+  // limit=100 默认值, 省略会把"全量"意图覆盖成 100 根。
+  return { period: period.value, adjust_mode: adjustMode.value, limit: windowBars.value }
 }
 
 async function load() {

@@ -98,7 +98,8 @@ async def get_klines(
 ) -> dict:
     """查询单个标的的 K 线序列（按日期升序）。
 
-    - start/end 给定时按闭区间过滤; 都不给时取最新 limit 根; limit 也为 None 时取全量。
+    - start/end 给定时按闭区间过滤; 都不给时取最新 limit 根; limit <= 0 表示不限制(取全量);
+      limit 为 None 时用默认 250 根。
     - period: daily/weekly/monthly; adjust_mode: forward/backward/none。
     - 代码不存在 → CodeNotFound; 代码存在但无任何 K 线 → KlineQueryError('该代码暂无行情数据')。
     - 资产类型未实现(当前仅 stock) → KlineQueryError。
@@ -123,8 +124,10 @@ async def get_klines(
     if end is not None:
         stmt = stmt.where(table.trade_date <= end)
 
-    if start is None and end is None and limit:
+    if start is None and end is None and limit and limit > 0:
         # 无区间约束: 取最新 limit 根(先倒序取再翻正, 保证升序返回)
+        # limit <= 0 视为"不限制"(前端"全部历史"档位显式传 0; 路由层的 limit 默认值
+        # 不会把该语义覆盖成限量)
         stmt = stmt.order_by(table.trade_date.desc()).limit(limit)
         rows = list(reversed((await session.execute(stmt)).scalars().all()))
     else:

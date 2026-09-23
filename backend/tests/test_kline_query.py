@@ -129,6 +129,18 @@ async def test_get_klines_full_history_when_no_limit(db):
     assert len(r["data"]) == 20
 
 
+async def test_get_klines_zero_limit_means_unlimited(db):
+    """limit<=0 = 不限制。防回归: 路由层曾用 limit=100 默认值把"全量"意图
+    覆盖成 100 根(浏览器验证发现), 故前端显式传 0。"""
+    sid = await _seed_stock(db, "600519")
+    await _seed_daily(db, sid, _daily_rows(20))
+    async with db() as s:
+        r = await get_klines(s, "stock", "600519", limit=0)
+        r_neg = await get_klines(s, "stock", "600519", limit=-1)
+    assert len(r["data"]) == 20
+    assert len(r_neg["data"]) == 20
+
+
 # ----- 周期映射 -----
 
 async def test_get_klines_period_reads_period_table(db):
