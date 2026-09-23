@@ -20,6 +20,11 @@
 """
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # 使脚本可直接执行(python scripts/xxx.py)
+
 import asyncio
 import logging
 
