@@ -34,7 +34,7 @@ date: 2026-08-31
 | quantpilot-frontend | compose 服务 `frontend` | node:20-alpine（构建）→ nginx:alpine（运行） | 托管 Vite 构建产物 + /api 反代；唯一映射宿主机端口 |
 | quantpilot-backend | compose 服务 `backend` | python:3.12-slim（多阶段） | FastAPI + uvicorn 单 worker；非 root（appuser, uid 1000） |
 | quantpilot-mysql | compose 服务 `mysql`（`profiles: ["local-db"]`，默认不启动） | mysql:8.0 | 可选本地库，与 RDS 模式二选一（见第 8 节） |
-| MySQL（RDS 模式） | 阿里云 RDS 托管实例 | — | 库名 `stockdb`，utf8mb4；连接串经 .env 注入 |
+| MySQL（RDS 模式） | 阿里云 RDS 托管实例 | — | 库名 `stockdb`；连接串经 .env 注入。字符集：建库建议 utf8mb4，**存量表实测 utf8mb3**（2026-09-22 核对，转码 runbook 见 11 节注） |
 
 ## 2. 部署架构总览
 
@@ -50,7 +50,7 @@ flowchart LR
         B["quantpilot-backend<br/>FastAPI + uvicorn, 8000<br/>仅 compose 网络内 expose"]
         M["quantpilot-mysql（可选）<br/>mysql:8.0<br/>profiles: local-db"]
     end
-    RDS["阿里云 RDS MySQL<br/>stockdb, utf8mb4, 3306"]
+    RDS["阿里云 RDS MySQL<br/>stockdb, 3306<br/>(表字符集 utf8mb3，见 11 节)"]
     SRC["公网数据源<br/>akshare / baostock / 国信限免"]
 
     U -- "http://127.0.0.1:80（本机或 SSH 隧道）" --> F
@@ -95,7 +95,7 @@ flowchart LR
 | 项 | 要求 |
 | --- | --- |
 | 实例 | MySQL 5.7+ / 8.0，与服务器网络可达（同地域 ECS 优先走 RDS **内网地址**，更稳更快） |
-| 建库 | `CREATE DATABASE stockdb DEFAULT CHARACTER SET utf8mb4;`（库名与 DATABASE_URL 中一致即可，需求基线为 stockdb） |
+| 建库 | `CREATE DATABASE stockdb DEFAULT CHARACTER SET utf8mb4;`（库名与 DATABASE_URL 中一致即可，需求基线为 stockdb）。**存量库实测为 utf8mb3**（2026-09-22，见 database-design §4.5/§6.3）：中文字段不受影响，转码为可选修维护项 |
 | 账号 | 具备 SELECT/INSERT/UPDATE/DELETE/CREATE/ALTER/INDEX 权限的账号（首次启动需建表） |
 | **白名单** | **必须在 RDS 控制台白名单（IP 白名单 / 安全组）中放行部署服务器的出口 IP**。RDS 默认拒绝一切未放行来源，这是本部署最常见的失败点：白名单没放行时 backend 起不来，表现为 `Can't connect to MySQL server` / 连接超时类错误（见 9 节 Q2）。注意放行的应是服务器的**公网出口 IP**（走内网地址则配 VPC/内网白名单组），不是你本地开发机的 IP——若还打算从本地开发机连库做 schema 操作，把开发机 IP 一并加入 |
 
@@ -391,6 +391,8 @@ ssh -L 8080:127.0.0.1:80 <用户名>@<服务器IP>
 | L-6 | local-db 模式下 backend 与 mysql 无启动编排依赖 | mysql 首次初始化期间 backend 会重启循环数轮，自愈（见第 8 节） |
 | L-7 | **已处置**（2026-08-31）：原 `backend/requirements.txt` 与 pyproject 漂移（缺 aiomysql/akshare 等），已删除该文件并重生成 `uv.lock` | 依赖以 `backend/pyproject.toml` 为唯一权威；镜像构建只认 pyproject；本地环境按 pyproject/uv.lock 安装 |
 | L-8 | `GET /api/health` 仅探活进程，不探数据库 | backend healthy 不代表 RDS 连通正常；连库问题看 backend 日志（Q2/Q4） |
+
+| L-9 | **表字符集为 utf8mb3**：存量 16 表实测 utf8mb3（建库时未显式指定，继承库默认；连接串也未带 charset 参数）。中文/生僻字不受影响（BMP 内），仅 4 字节字符（emoji 等）写入会报错。转码需逐表 `ALTER CONVERT`+停机窗口，暂缓；新连接串已带 `charset=utf8mb4`。 |
 
 ## 12. 变更日志
 
