@@ -163,25 +163,28 @@ async def phase_daily(parquet: Path, ticker_map: dict[str, int]) -> int:
     cols = ["ticker", "date", "preclose", "open", "high", "low", "close",
             "volume", "amount", "adjfactor", "status"]
     total = pf.metadata.num_rows
-    done, pending, started = 0, 0, time.time()
+    done, since_log, started = 0, 0, time.time()
     async with AsyncSessionLocal() as session:
         for batch in pf.iter_batches(batch_size=1_000_000, columns=cols):
-            records = _transform_daily(batch.to_pandas(), ticker_map)
-            for i in range(0, len(records), DAILY_STMT_ROWS):
-                stmt = mysql_insert(StockDailyKline.__table__).values(records[i:i + DAILY_STMT_ROWS])
-                stmt = stmt.on_duplicate_key_update(
-                    {c: stmt.inserted[c] for c in DailyCols if c not in ("stock_id", "trade_date")}
-                )
-                await session.execute(stmt)
-                pending += min(DAILY_STMT_ROWS, len(records) - i)
-                if pending >= DAILY_COMMIT_ROWS:
-                    await session.commit()
-                    done += pending
-                    pending = 0
+            pdf = batch.to_pandas()
+            # 按 commit 粒度切片构造 records（整批 100 万 dict 常驻会推高峰值 ~1GB）
+            for start in range(0, len(pdf), DAILY_COMMIT_ROWS):
+                records = _transform_daily(pdf.iloc[start:start + DAILY_COMMIT_ROWS], ticker_map)
+                for i in range(0, len(records), DAILY_STMT_ROWS):
+                    stmt = mysql_insert(StockDailyKline.__table__).values(records[i:i + DAILY_STMT_ROWS])
+                    stmt = stmt.on_duplicate_key_update(
+                        {c: stmt.inserted[c] for c in DailyCols if c not in ("stock_id", "trade_date")}
+                    )
+                    await session.execute(stmt)
+                await session.commit()  # 每 DAILY_COMMIT_ROWS 一个事务
+                done += len(records)
+                since_log += len(records)
+                if since_log >= 500_000:
                     rate = done / max(time.time() - started, 1e-6)
                     eta = (total - done) / max(rate, 1e-6)
                     logger.info("日线 %d/%d 行 (%.0f 行/s, ETA %.0f 分钟)", done, total, rate, eta / 60)
-        await session.commit()
+                    since_log = 0
+            del pdf
     logger.info("日线完成: %d 行, 耗时 %.1f 分钟", total, (time.time() - started) / 60)
     return total
 
@@ -214,130 +217,214 @@ async def phase_periods(parquet: Path, ticker_map: dict[str, int]) -> tuple[int,
     usecols = ["ticker", "date", "open", "high", "low", "close", "volume", "amount", "adjfactor"]
     df = pd.read_parquet(parquet, columns=usecols).rename(columns={"adjfactor": "adj_factor"})
     df = apply_unit_conversion(df)  # 手/千元 → 股/元, 契约与 aggregation/库内一致
-    n_w = await _write_periods(aggregate_periods(df, "W"), ticker_map, StockWeeklyKline)
-    logger.info("周线完成: %d 行", n_w)
-    n_m = await _write_periods(aggregate_periods(df, "M"), ticker_map, StockMonthlyKline)
-    logger.info("月线完成: %d 行", n_m)
+    df["ticker"] = df["ticker"].astype("category")  # 14M 行字符串 → 5830 类目
+    tickers = list(df["ticker"].unique())
+    n_w = n_m = 0
+    # 聚合按 ticker 分块: groupby 键含 ticker, 分块结果与整表等价, 中间态峰值从 ~2.5GB 降到单块几十 MB
+    for i in range(0, len(tickers), PERIOD_CHUNK_TICKERS):
+        part = tickers[i:i + PERIOD_CHUNK_TICKERS]
+        chunk = df[df["ticker"].isin(part)]
+        n_w += await _write_periods(aggregate_periods(chunk, "W"), ticker_map, StockWeeklyKline)
+        n_m += await _write_periods(aggregate_periods(chunk, "M"), ticker_map, StockMonthlyKline)
+        del chunk
+        logger.info("周/月线聚合进度: %d/%d 只", min(i + PERIOD_CHUNK_TICKERS, len(tickers)), len(tickers))
+    logger.info("周线完成: %d 行; 月线完成: %d 行", n_w, n_m)
     return n_w, n_m
 
 
 # ----- phase 4: 校验 -----
 
 
-async def phase_validate(parquet: Path, ticker_map: dict[str, int]) -> bool:
+def _daily_row_matches(k, row) -> bool:
+    """DB ORM 行(Numeric 列为 Decimal) vs parquet 行逐字段对比 — 统一 float() 化.
+
+    照 services/indicators/recalc.py 的既有写法; Decimal 与 float 直接混算会 TypeError.
+    """
+    try:
+        return (
+            abs(float(k.open) - float(row["open"])) < 1e-9
+            and abs(float(k.high) - float(row["high"])) < 1e-9
+            and abs(float(k.low) - float(row["low"])) < 1e-9
+            and abs(float(k.close) - float(row["close"])) < 1e-9
+            and abs(float(k.pre_close) - float(row["preclose"])) < 1e-9
+            and abs(float(k.adj_factor) - float(row["adjfactor"])) < 1e-6
+            and int(k.volume) == round(float(row["volume"]) * 100)
+            and abs(float(k.amount) - float(row["amount"]) * 1000) < 0.001
+            and k.status == row["status"]
+        )
+    except (TypeError, KeyError, AttributeError):
+        return False
+
+
+def _period_row_matches(r, e) -> bool:
+    """DB 周期线行 vs 期望行(DB 日线复算) 对比. 容差覆盖 DECIMAL(12,3) 舍入半格."""
+    return (
+        r.trade_date == e.trade_date
+        and abs(float(r.open) - float(e.open)) < 0.002
+        and abs(float(r.high) - float(e.high)) < 0.002
+        and abs(float(r.low) - float(e.low)) < 0.002
+        and abs(float(r.close) - float(e.close)) < 0.002
+        and int(r.volume) == round(float(e.volume))
+        and abs(float(r.amount) - float(e.amount)) < 0.01
+        and abs(float(r.adj_factor) - float(e.adj_factor)) < 1e-6
+    )
+
+
+async def phase_validate(parquet: Path) -> bool:
+    """校验口径全部限定在 parquet 覆盖范围(股票集 + 最大日期)内, 存量数据不参与."""
+    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
-    ok = True
+    results: list[tuple[str, bool, str]] = []
 
     def report(name: str, passed: bool, detail: str = "") -> None:
-        nonlocal ok
-        ok &= passed
+        results.append((name, passed, detail))
         logger.info("[%s] %s%s", "PASS" if passed else "FAIL", name, f" — {detail}" if detail else "")
+
+    async def step(name: str, fn) -> None:
+        try:
+            await fn()
+        except Exception as e:  # 单步异常不毒化其余校验
+            report(name, False, f"步骤异常 {type(e).__name__}: {e}")
 
     pf = pq.ParquetFile(parquet)
     n_src = pf.metadata.num_rows
-    tickers = list(ticker_map)
-    id_list = list(ticker_map.values())
+    src_tickers = pq.read_table(parquet, columns=["ticker"])["ticker"].unique().to_pylist()
+    max_date = pc.max(pq.read_table(parquet, columns=["date"])["date"]).as_py().date()
 
-    # 1. stocks 覆盖
-    async with AsyncSessionLocal() as session:
-        n_stocks = (await session.execute(
-            select(func.count()).select_from(Stock).where(Stock.code.in_(t.split(".")[0] for t in tickers))
-        )).scalar()
-    report("stocks 元数据", n_stocks >= len(tickers), f"DB {n_stocks} ≥ parquet {len(tickers)}（DB 可能含存量多出股票）")
+    full_map = await build_ticker_map()
+    id_list = [full_map[t] for t in src_tickers if t in full_map]
 
-    # 2. 日线行数（分批 IN 累加, 顺带 4/5 的聚合）
-    count = 0
-    for i in range(0, len(id_list), 1000):
-        chunk = id_list[i:i + 1000]
-        async with AsyncSessionLocal() as session:
-            count += (await session.execute(
-                select(func.count()).select_from(StockDailyKline).where(StockDailyKline.stock_id.in_(chunk))
-            )).scalar()
-    extra = count - n_src
-    report("日线行数", count >= n_src,
-           f"DB {count} vs parquet {n_src}" + (f"（多 {extra} 行: 可能是导入窗口后新交易日残留）" if extra else ""))
-
-    # 3. 抽样 100 行逐字段对比（强制含 600519.SH 验证存量覆盖）
-    forced = pq.read_table(parquet, filters=[("ticker", "=", "600519.SH")]).to_pandas().tail(1)
-    pool = pd.concat([
-        pf.read_row_group(pf.metadata.num_row_groups - 1).to_pandas().sample(n=99, random_state=42),
-        forced,
-    ])
-    mismatches = 0
-    async with AsyncSessionLocal() as session:
-        for _, row in pool.iterrows():
-            sid = ticker_map[row["ticker"]]
-            k = (await session.execute(
-                select(StockDailyKline).where(
-                    StockDailyKline.stock_id == sid, StockDailyKline.trade_date == row["date"].date())
-            )).scalar_one_or_none()
-            if k is None:
-                mismatches += 1
-                continue
-            good = (
-                abs(k.open - row["open"]) < 1e-9 and abs(k.close - row["close"]) < 1e-9
-                and abs(k.high - row["high"]) < 1e-9 and abs(k.low - row["low"]) < 1e-9
-                and abs(k.pre_close - row["preclose"]) < 1e-9 and abs(k.adj_factor - row["adjfactor"]) < 1e-6
-                and k.volume == round(row["volume"] * 100) and abs(k.amount - row["amount"] * 1000) < 0.001
-                and k.status == row["status"]
-            )
-            mismatches += 0 if good else 1
-    report("抽样 100 行对比", mismatches == 0, f"{mismatches} 行不一致")
-
-    # 4/5. 全量聚合 sum + MAX(adj_factor)（pyarrow 列式求和, 免全表进内存）
-    import pyarrow.compute as pc
-
-    va = pq.read_table(parquet, columns=["volume", "amount"])
-    src_vol = round(pc.sum(va["volume"]).as_py() * 100)
-    src_amt = round(pc.sum(va["amount"]).as_py() * 1000)  # float64 精度原因只比到元
-    async with AsyncSessionLocal() as session:
-        sums = (await session.execute(
-            select(func.sum(StockDailyKline.volume), func.sum(StockDailyKline.amount),
-                   func.max(StockDailyKline.adj_factor))
-        )).one()
-    rel_vol = abs(sums[0] - src_vol) / src_vol
-    rel_amt = abs(float(sums[1]) - src_amt) / src_amt
-    report("SUM(volume/amount)", rel_vol < 1e-9 and rel_amt < 1e-9,
-           f"volume 相对误差 {rel_vol:.2e}, amount 相对误差 {rel_amt:.2e}")
-    report("MAX(adj_factor)", sums[2] is not None and float(sums[2]) < 999999, f"max={sums[2]}（DECIMAL(12,6) 上限 999999）")
-
-    # 6/7. 周月线行数 + 样本值对比（复算聚合对比 DB）
-    usecols = ["ticker", "date", "open", "high", "low", "close", "volume", "amount", "adjfactor"]
-    agg_src = pd.read_parquet(parquet, columns=usecols).rename(columns={"adjfactor": "adj_factor"})
-    for freq, table, n_expect in (("W", StockWeeklyKline, None), ("M", StockMonthlyKline, None)):
-        expect = aggregate_periods(agg_src, freq)
-        async with AsyncSessionLocal() as session:
-            n_db = (await session.execute(select(func.count()).select_from(table))).scalar()
-        report(f"{'周' if freq == 'W' else '月'}线行数", n_db == len(expect), f"DB {n_db} vs 复算 {len(expect)}")
-
-        # 样本: 000333.SZ（多次除权）最后 3 根 bar 逐字段对比
-        sid = ticker_map["000333.SZ"]
-        exp = expect[expect["ticker"] == "000333.SZ"].sort_values("trade_date").tail(3)
+    # 1. stocks 覆盖 + market 后缀一致
+    async def check_stocks() -> None:
         async with AsyncSessionLocal() as session:
             rows = (await session.execute(
-                select(table).where(table.stock_id == sid).order_by(table.trade_date.desc()).limit(3)
-            )).scalars().all()
-        good = len(rows) == len(exp) and all(
-            r.trade_date == e.trade_date and abs(r.open - e.open) < 1e-9 and abs(r.close - e.close) < 1e-9
-            and abs(r.high - e.high) < 1e-9 and abs(r.low - e.low) < 1e-9
-            and r.volume == round(e.volume) and abs(r.amount - e.amount) < 0.001
-            and abs(r.adj_factor - e.adj_factor) < 1e-6
-            for r, e in zip(rows, exp.iloc[::-1].itertuples())
-        )
-        report(f"{'周' if freq == 'W' else '月'}线样本对比(000333.SZ 末 3 根)", good)
+                select(Stock.id, Stock.code, Stock.market).where(Stock.code.in_(t.split(".")[0] for t in src_tickers))
+            )).all()
+        db_keys = {f"{code}.{market}" for _, code, market in rows}
+        missing = [t for t in src_tickers if t not in db_keys]
+        wrong_market = [t for t in src_tickers if t not in missing and t not in full_map]
+        report("stocks 元数据覆盖+market", not missing and not wrong_market,
+               f"缺失 {len(missing)} 市场错配 {len(wrong_market)}"
+               + (f", 例: {missing[:3]}{wrong_market[:3]}" if missing or wrong_market else ""))
+
+    await step("stocks 元数据覆盖+market", check_stocks)
+
+    # 2. 日线行数 == parquet 行数（限定股票集 + 最大日期）
+    async def check_daily_count() -> None:
+        count = 0
+        async with AsyncSessionLocal() as session:
+            for i in range(0, len(id_list), 1000):
+                count += (await session.execute(
+                    select(func.count()).select_from(StockDailyKline).where(
+                        StockDailyKline.stock_id.in_(id_list[i:i + 1000]),
+                        StockDailyKline.trade_date <= max_date)
+                )).scalar()
+        report("日线行数(限定口径)", count == n_src, f"DB {count} vs parquet {n_src}")
+
+    await step("日线行数(限定口径)", check_daily_count)
+
+    # 3. 抽样逐字段对比（强制含 600519.SH 验证存量覆盖）
+    async def check_sample() -> None:
+        forced = pq.read_table(parquet, filters=[("ticker", "=", "600519.SH")]).to_pandas().tail(1)
+        tail_group = pf.read_row_group(pf.metadata.num_row_groups - 1).to_pandas()
+        pool = pd.concat([tail_group.sample(n=min(99, len(tail_group)), random_state=42), forced])
+        mismatches = 0
+        async with AsyncSessionLocal() as session:
+            for _, row in pool.iterrows():
+                sid = full_map.get(row["ticker"])
+                if sid is None:
+                    mismatches += 1
+                    continue
+                k = (await session.execute(
+                    select(StockDailyKline).where(
+                        StockDailyKline.stock_id == sid, StockDailyKline.trade_date == row["date"].date())
+                )).scalar_one_or_none()
+                if k is None or not _daily_row_matches(k, row):
+                    mismatches += 1
+        report("抽样 100 行对比", mismatches == 0, f"{mismatches} 行不一致")
+
+    await step("抽样 100 行对比", check_sample)
+
+    # 4/5. 全量 SUM + MAX(adj_factor)（限定口径; pyarrow 列式求和免全表进内存）
+    async def check_sums() -> None:
+        va = pq.read_table(parquet, columns=["volume", "amount"])
+        src_vol = round(pc.sum(va["volume"]).as_py() * 100)
+        src_amt = round(pc.sum(va["amount"]).as_py() * 1000)  # float64 精度原因只比到元
+        async with AsyncSessionLocal() as session:
+            sums = (await session.execute(
+                select(func.sum(StockDailyKline.volume), func.sum(StockDailyKline.amount),
+                       func.max(StockDailyKline.adj_factor))
+                .where(StockDailyKline.stock_id.in_(id_list), StockDailyKline.trade_date <= max_date)
+            )).one()
+        rel_vol = abs(float(sums[0]) - src_vol) / src_vol
+        rel_amt = abs(float(sums[1]) - src_amt) / src_amt
+        report("SUM(volume/amount)", rel_vol < 1e-9 and rel_amt < 1e-9,
+               f"volume 相对误差 {rel_vol:.2e}, amount 相对误差 {rel_amt:.2e}")
+        report("MAX(adj_factor)", sums[2] is not None and float(sums[2]) < 999999,
+               f"max={sums[2]}（DECIMAL(12,6) 上限 999999）")
+
+    await step("SUM(volume/amount)", check_sums)
+
+    # 6/7. 周月线行数（两列复算）+ 跨源样本（DB 日线复算 vs DB 周线, 非 parquet 同源复算）
+    async def check_period_counts() -> None:
+        td = pq.read_table(parquet, columns=["ticker", "date", "volume"]).to_pandas()
+        td["date"] = pd.to_datetime(td["date"])
+        for freq, table in (("W", StockWeeklyKline), ("M", StockMonthlyKline)):
+            tv = td[td["volume"] > 0]
+            n_expect = tv.groupby([tv["ticker"], tv["date"].dt.to_period("W-FRI" if freq == "W" else "M")]).ngroups
+            async with AsyncSessionLocal() as session:
+                n_db = (await session.execute(select(func.count()).select_from(table))).scalar()
+            report(f"{'周' if freq == 'W' else '月'}线行数", n_db == n_expect, f"DB {n_db} vs 复算 {n_expect}")
+
+    async def check_period_sample() -> None:
+        sid = full_map.get("000333.SZ")
+        if sid is None:
+            report("周/月线跨源样本(000333.SZ)", False, "stocks 无 000333.SZ")
+            return
+        for freq, table in (("W", StockWeeklyKline), ("M", StockMonthlyKline)):
+            async with AsyncSessionLocal() as session:
+                daily = (await session.execute(
+                    select(StockDailyKline).where(StockDailyKline.stock_id == sid)
+                    .order_by(StockDailyKline.trade_date)
+                )).scalars().all()
+                period_rows = (await session.execute(
+                    select(table).where(table.stock_id == sid).order_by(table.trade_date.desc()).limit(3)
+                )).scalars().all()
+            src = pd.DataFrame([{
+                "ticker": "000333.SZ", "date": d.trade_date, "open": float(d.open), "high": float(d.high),
+                "low": float(d.low), "close": float(d.close), "volume": float(d.volume),
+                "amount": float(d.amount or 0), "adj_factor": float(d.adj_factor or 0),
+            } for d in daily])
+            expect = aggregate_periods(src, freq).sort_values("trade_date").tail(3)
+            good = len(period_rows) == len(expect) and all(
+                _period_row_matches(r, e)
+                for r, e in zip(period_rows, expect.iloc[::-1].itertuples())
+            )
+            report(f"{'周' if freq == 'W' else '月'}线跨源样本(000333.SZ 末3根, DB日线复算)", good)
+
+    await step("周/月线行数", check_period_counts)
+    await step("周/月线跨源样本", check_period_sample)
 
     # 8. 存量覆盖确认: 600519.SH 的 pre_close/status 已被 parquet 值填充
-    async with AsyncSessionLocal() as session:
-        filled = (await session.execute(
-            select(func.count()).select_from(StockDailyKline)
-            .where(StockDailyKline.stock_id == ticker_map["600519.SH"],
-                   StockDailyKline.pre_close.isnot(None), StockDailyKline.status.isnot(None))
-        )).scalar()
-    report("存量数据已被覆盖(600519.SH)", filled > 0, f"{filled} 行带 pre_close/status")
+    async def check_overwrite() -> None:
+        sid = full_map.get("600519.SH")
+        if sid is None:
+            report("存量数据已被覆盖(600519.SH)", False, "stocks 无 600519.SH")
+            return
+        async with AsyncSessionLocal() as session:
+            filled = (await session.execute(
+                select(func.count()).select_from(StockDailyKline)
+                .where(StockDailyKline.stock_id == sid,
+                       StockDailyKline.pre_close.isnot(None), StockDailyKline.status.isnot(None))
+            )).scalar()
+        report("存量数据已被覆盖(600519.SH)", filled > 0, f"{filled} 行带 pre_close/status")
 
-    logger.info("校验%s", "全部通过" if ok else "存在 FAIL 项")
-    return ok
+    await step("存量数据已被覆盖", check_overwrite)
+
+    failed = [name for name, passed, _ in results if not passed]
+    logger.info("校验完成: %d 项, FAIL: %s", len(results), failed or "无")
+    return not failed
 
 
 # ----- 入口 -----
@@ -365,7 +452,7 @@ async def main() -> None:
     if args.phase in ("periods", "all"):
         await phase_periods(args.parquet, ticker_map)
     if args.phase in ("validate", "all"):
-        passed = await phase_validate(args.parquet, ticker_map)
+        passed = await phase_validate(args.parquet)  # 口径限定在 parquet 覆盖范围, 不依赖外部映射
         sys.exit(0 if passed else 1)
 
 
