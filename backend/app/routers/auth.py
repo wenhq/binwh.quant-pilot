@@ -119,7 +119,7 @@ async def refresh(request: Request, response: Response):
     if not refresh_token:
         raise HTTPException(status_code=401, detail="缺少 refresh token")
     try:
-        payload = decode_token(refresh_token)
+        payload = decode_token(refresh_token, "refresh")  # TD-02: 类型校验
         username = payload.get("sub")
     except ValueError:
         raise HTTPException(status_code=401, detail="无效的 refresh token") from None

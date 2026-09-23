@@ -24,12 +24,11 @@ dependencies = [
     "joblib>=1.3.2",
     # auth (httpOnly cookie + refresh token)
     # >=3.4.0: CVE-2024-33663/33664 修复线(算法混淆/JWT bomb),见 plan 2026-09-21-001 U1
-    "python-jose[cryptography]>=3.4.0",
-    "passlib[bcrypt]>=1.7.4",
     # 钉在 4.0.x：bcrypt 4.1+ 移除 __about__ 模块，passlib 1.7.4 读取版本号会报错
-    "bcrypt>=4.0.1,<4.1",
     # 用户资料 EmailStr 校验(pydantic EmailStr 的依赖)
     "email-validator>=2.3.0",
+    "pyjwt>=2.8.0",
+    "pwdlib[bcrypt]>=0.2.1",
 ]
 
 [dependency-groups]

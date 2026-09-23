@@ -364,3 +364,25 @@ async def test_profile_email_clear_then_reusable(client):
     resp = await client.patch("/api/auth/profile", json={"email": "x@example.com"})
     assert resp.status_code == 200
     assert resp.json()["email"] == "x@example.com"
+
+
+async def test_refresh_token_rejected_as_access_credential(client):
+    """TD-02 回归: refresh token 不能当 access 凭证访问业务端点."""
+    from app.services.auth.security import create_refresh_token
+
+    await _seed_user()
+    resp = await client.get(
+        "/api/auth/me", cookies={"access_token": create_refresh_token("testuser")}
+    )
+    assert resp.status_code == 401
+
+
+async def test_access_token_rejected_at_refresh_endpoint(client):
+    """TD-02 回归: access token 不能当 refresh 凭证换取新会话."""
+    from app.services.auth.security import create_access_token
+
+    access = create_access_token("testuser")
+    resp = await client.post(
+        "/api/auth/refresh", cookies={"refresh_token": access}
+    )
+    assert resp.status_code == 401

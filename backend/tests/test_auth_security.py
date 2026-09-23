@@ -25,10 +25,25 @@ def test_create_and_decode_access_token():
 
 def test_create_and_decode_refresh_token():
     token = create_refresh_token("alice")
-    payload = decode_token(token)
+    payload = decode_token(token, "refresh")
     assert payload["sub"] == "alice"
+    assert payload["typ"] == "refresh"
 
 
 def test_decode_invalid_token_raises():
     with pytest.raises(ValueError):
         decode_token("not-a-real-token")
+
+
+def test_decode_enforces_expected_typ():
+    """TD-02 回归: access/refresh 不再互换——类型不符抛 ValueError."""
+    access = create_access_token("alice")
+    refresh = create_refresh_token("alice")
+
+    assert decode_token(access, "access")["typ"] == "access"
+    assert decode_token(refresh, "refresh")["typ"] == "refresh"
+
+    with pytest.raises(ValueError):
+        decode_token(refresh, "access")  # refresh 冒充 access
+    with pytest.raises(ValueError):
+        decode_token(access, "refresh")  # access 冒充 refresh

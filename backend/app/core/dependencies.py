@@ -13,7 +13,7 @@ async def get_current_user(request: Request) -> User:
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未认证")
     try:
-        payload = decode_token(token)
+        payload = decode_token(token, "access")  # TD-02: access/refresh 不再互换
         username = payload.get("sub")
         if username is None:
             raise ValueError("missing sub")
