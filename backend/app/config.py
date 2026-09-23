@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     market_sync_hour: int = 15
     market_sync_minute: int = 5
     market_sync_retry_minutes: int = 30
+    market_sync_max_retries: int = 3  # 当日同步失败后的重试次数上限
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

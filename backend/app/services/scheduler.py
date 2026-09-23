@@ -228,6 +228,32 @@ async def _run_daily_sync() -> None:
 # ----- 后台调度循环 -----
 
 
+async def _run_sync_with_retry() -> bool:
+    """执行当日同步,失败按 market_sync_retry_minutes 间隔重试至多 max_retries 次.
+
+    TD-06 修复: 旧实现失败后落到循环顶部重算触发点,实际跳到次日——单次失败
+    耗掉整天同步。现在直接重试当日任务; 连续重试仍失败才放弃至下一交易日。
+    返回是否成功。
+    """
+    for attempt in range(settings.market_sync_max_retries + 1):  # 0=初次, 1..N=重试
+        try:
+            await _run_daily_sync()
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if attempt >= settings.market_sync_max_retries:
+                logger.error("Sync failed after %d attempts: %s. Waiting for next trading day", attempt + 1, e)
+                return False
+            retry_delta = timedelta(minutes=settings.market_sync_retry_minutes)
+            logger.warning(
+                "Sync failed (attempt %d/%d): %s. Retrying in %s",
+                attempt + 1, settings.market_sync_max_retries + 1, e, retry_delta,
+            )
+            await asyncio.sleep(retry_delta.total_seconds())
+    return False
+
+
 async def _scheduler_loop() -> None:
     """后台任务: 每个交易日上海时间 15:05 执行同步 (小时/分钟/重试间隔读 settings)."""
     logger.info("Scheduler loop started")
@@ -239,14 +265,11 @@ async def _scheduler_loop() -> None:
 
         try:
             await asyncio.sleep(wait_seconds)
-            await _run_daily_sync()
         except asyncio.CancelledError:
             logger.info("Scheduler loop cancelled")
             break
-        except Exception as e:
-            retry_delta = timedelta(minutes=settings.market_sync_retry_minutes)
-            logger.error("Sync failed: %s. Retrying in %s", e, retry_delta)
-            await asyncio.sleep(retry_delta.total_seconds())
+
+        await _run_sync_with_retry()
 
 
 _scheduler_task: asyncio.Task | None = None
