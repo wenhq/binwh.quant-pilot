@@ -105,6 +105,7 @@ Cookie 写入逻辑：`backend/app/routers/auth.py::_set_cookie`；Cookie 常量
 | 19 | PATCH | `/api/admin/settings` | 需管理员 |
 | 20 | POST | `/api/data/sync/{stock_code}` | 需登录 |
 | 21 | GET | `/api/data/stock/{stock_code}/daily` | 需登录 |
+| 21b | GET | `/api/data/stocks/search` | 需登录 |
 | 22 | POST | `/api/data/import/batch` | 需登录 |
 | 23 | POST | `/api/data/import/retry` | 需登录 |
 | 24 | GET | `/api/data/import/progress` | 需登录 |
@@ -323,7 +324,11 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `limit` | int | 100 | 返回最近 N 根 K 线（响应按日期升序） |
+| `limit` | int | 100 | 无日期区间时返回最近 N 根（响应按日期升序）；给了 `start`/`end` 时仅作上限 |
+| `start` | date（YYYY-MM-DD） | null | 起始日（闭区间）；与 `end` 均不给时取最近 `limit` 根 |
+| `end` | date（YYYY-MM-DD） | null | 结束日（闭区间） |
+| `period` | str | `daily` | 周期：`daily` / `weekly` / `monthly`（周月线读专用表） |
+| `adjust_mode` | str | `forward` | 复权口径：`forward`（前复权，默认）/ `backward` / `none`；读取期现场计算，见 database-design.md §4.3 |
 
 - **成功响应** `200`：
 
@@ -331,6 +336,9 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 {
   "stock_code": "600519",
   "name": "贵州茅台",
+  "market": "SH",
+  "period": "daily",
+  "adjust_mode": "forward",
   "data": [
     {
       "trade_date": "2026-08-28",
@@ -345,8 +353,33 @@ interface RegisterRequest { username: string; password: string; invite_token?: s
 }
 ```
 
-- **错误响应**：`404 {"detail": "Stock not found"}`；`422` — `limit` 非整数。
+- **错误响应**：`404` 代码在库中不存在（`"股票代码不存在: xxx"`）；`400` 代码存在但无该周期数据 / 起始日晚于结束日 / 未知 `period` / 未知 `adjust_mode`；`422` — 参数类型错误。
+- **说明**：`volume` 单位股、`amount` 单位元（database-design.md §5.3a 库级单位规范）。周月线为"期末因子归一 raw"存储（§3.17），读取期套用同一复权引擎后与日线重采样一致。
 - **追溯**：FR-DATA-011、NFR-PERF-001（约 1 年日线 P95 < 1s）。
+
+#### 4.3.2b GET /api/data/stocks/search
+
+- **鉴权**：需登录。
+- **用途**：K 线页的代码联想输入（按代码前缀匹配）。股票名称大面积为 NULL（全市场导入未带名），故只按代码维度搜索。
+- **查询参数**：
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `q` | str | `""` | 代码前缀，须为 ≤6 位数字；非数字/超长/空均返回空列表（而非 400） |
+| `limit` | int | 20 | 返回条数上限 |
+
+- **成功响应** `200`：
+
+```json
+{
+  "stocks": [
+    { "code": "600519", "name": "贵州茅台", "market": "SH" },
+    { "code": "600000", "name": null, "market": "SH" }
+  ]
+}
+```
+
+- **追溯**：FR-DATA-011（查询入口）、FR-DATA-012（代码/市场维度）。
 
 #### 4.3.3 GET /api/data/index/{index_code}/daily
 

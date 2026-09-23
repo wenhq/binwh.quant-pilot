@@ -1,5 +1,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert
@@ -9,6 +11,9 @@ from app.core.dependencies import get_current_user
 from app.database import get_db, AsyncSessionLocal
 from app.models import Stock, StockDailyKline, Index, IndexDailyKline, Etf, EtfDailyKline
 from app.services.data.akshare_client import fetch_stock_daily, fetch_stock_info
+from app.services.data.kline_query import CodeNotFound, KlineQueryError
+from app.services.data.kline_query import search_stocks as search_stocks_service
+from app.services.data.kline_query import get_klines
 from app.services.data.normalizer import normalize_daily
 
 # Router-level auth: every /data endpoint (incl. sync/import writes) requires login.
@@ -68,34 +73,42 @@ async def sync_stock(stock_code: str):
     return {"stock_code": stock_code, "synced": len(df)}
 
 
-@router.get("/stock/{stock_code:str}/daily")
-async def get_daily_klines(stock_code: str, limit: int = 100):
-    """Return daily klines for a stock from MySQL."""
-    async with AsyncSessionLocal() as session:
-        result = await session.execute(select(Stock).where(Stock.code == stock_code))
-        stock = result.scalar_one_or_none()
-        if not stock:
-            raise HTTPException(status_code=404, detail="Stock not found")
+@router.get("/stocks/search")
+async def search_stocks(q: str = "", limit: int = 20):
+    """按代码前缀搜索股票（K 线页代码联想输入）。
 
-        klines = await session.execute(
-            select(StockDailyKline)
-            .where(StockDailyKline.stock_id == stock.id)
-            .order_by(StockDailyKline.trade_date.desc())
-            .limit(limit)
-        )
-        data = [
-            {
-                "trade_date": str(k.trade_date),
-                "open": float(k.open),
-                "close": float(k.close),
-                "high": float(k.high),
-                "low": float(k.low),
-                "volume": k.volume,
-                "amount": float(k.amount) if k.amount else None,
-            }
-            for k in klines.scalars().all()
-        ]
-        return {"stock_code": stock.code, "name": stock.name, "data": data[::-1]}
+    名称大面积为 NULL（全市场导入未带名），故只按代码匹配；q 非数字时返回空列表
+    （输入框边打边搜时联想自然收敛）。限量默认 20。
+    """
+    async with AsyncSessionLocal() as session:
+        stocks = await search_stocks_service(session, q, limit)
+    return {"stocks": stocks}
+
+
+@router.get("/stock/{stock_code:str}/daily")
+async def get_daily_klines(
+    stock_code: str,
+    limit: int = 100,
+    start: date | None = None,
+    end: date | None = None,
+    period: str = "daily",
+    adjust_mode: str = "forward",
+):
+    """Return klines for a stock from MySQL (period: daily/weekly/monthly).
+
+    start/end 为闭区间; 均不给时取最近 limit 根; 复权口径默认前复权(看图无除权跳空)。
+    响应回显 period/adjust_mode, 调用方无需猜测当前口径。
+    """
+    async with AsyncSessionLocal() as session:
+        try:
+            return await get_klines(
+                session, "stock", stock_code,
+                start=start, end=end, period=period, adjust_mode=adjust_mode, limit=limit,
+            )
+        except CodeNotFound as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except KlineQueryError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
 
 # ----- U6: 批量导入 / 重试 / 进度 -----
