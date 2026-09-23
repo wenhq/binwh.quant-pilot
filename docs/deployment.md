@@ -34,7 +34,7 @@ date: 2026-08-31
 | quantpilot-frontend | compose 服务 `frontend` | node:20-alpine（构建）→ nginx:alpine（运行） | 托管 Vite 构建产物 + /api 反代；唯一映射宿主机端口 |
 | quantpilot-backend | compose 服务 `backend` | python:3.12-slim（多阶段） | FastAPI + uvicorn 单 worker；非 root（appuser, uid 1000） |
 | quantpilot-mysql | compose 服务 `mysql`（`profiles: ["local-db"]`，默认不启动） | mysql:8.0 | 可选本地库，与 RDS 模式二选一（见第 8 节） |
-| MySQL（RDS 模式） | 阿里云 RDS 托管实例 | — | 库名 `stockdb`；连接串经 .env 注入。字符集：建库建议 utf8mb4，**存量表实测 utf8mb3**（2026-09-22 核对，转码 runbook 见 11 节注） |
+| MySQL（RDS 模式） | 阿里云 RDS 托管实例 | — | 库名 `stockdb`，utf8mb4（2026-09-23 迁移后）；连接串经 .env 注入 |
 
 ## 2. 部署架构总览
 
@@ -50,7 +50,7 @@ flowchart LR
         B["quantpilot-backend<br/>FastAPI + uvicorn, 8000<br/>仅 compose 网络内 expose"]
         M["quantpilot-mysql（可选）<br/>mysql:8.0<br/>profiles: local-db"]
     end
-    RDS["阿里云 RDS MySQL<br/>stockdb, 3306<br/>(表字符集 utf8mb3，见 11 节)"]
+    RDS["阿里云 RDS MySQL<br/>stockdb · utf8mb4 · 3306"]
     SRC["公网数据源<br/>akshare / baostock / 国信限免"]
 
     U -- "http://127.0.0.1:80（本机或 SSH 隧道）" --> F
@@ -392,7 +392,7 @@ ssh -L 8080:127.0.0.1:80 <用户名>@<服务器IP>
 | L-7 | **已处置**（2026-08-31）：原 `backend/requirements.txt` 与 pyproject 漂移（缺 aiomysql/akshare 等），已删除该文件并重生成 `uv.lock` | 依赖以 `backend/pyproject.toml` 为唯一权威；镜像构建只认 pyproject；本地环境按 pyproject/uv.lock 安装 |
 | L-8 | `GET /api/health` 仅探活进程，不探数据库 | backend healthy 不代表 RDS 连通正常；连库问题看 backend 日志（Q2/Q4） |
 
-| L-9 | **表字符集为 utf8mb3**：存量 16 表实测 utf8mb3（建库时未显式指定，继承库默认；连接串也未带 charset 参数）。中文/生僻字不受影响（BMP 内），仅 4 字节字符（emoji 等）写入会报错。转码需逐表 `ALTER CONVERT`+停机窗口，暂缓；新连接串已带 `charset=utf8mb4`。 |
+| ~~L-9~~ | ~~表字符集为 utf8mb3~~ **已于 2026-09-23 迁移为 utf8mb4**（16 表 CONVERT + 库默认调整，`scripts/migrate_charset_utf8mb4.py` 幂等；排序规则 utf8mb4_general_ci 与原同族） |
 
 ## 12. 变更日志
 

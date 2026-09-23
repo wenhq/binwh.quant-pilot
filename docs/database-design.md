@@ -49,7 +49,7 @@ DATABASE_URL=mysql+aiomysql://user:password@your-rds-host.mysql.rds.aliyuncs.com
 ```
 
 > 真实主机、账号、口令一律经 `.env` 注入（FR-DEPLOY-003 / NFR-SEC-004），文档与代码仓库中不得出现。
-> **实况偏差（2026-09-22 核对）**：真实 `backend/.env` 的连接串**未带** `?charset=utf8mb4`，表字符集因此继承库默认 utf8mb3——详见 4.5 的修复方向。
+> **实况（2026-09-23 更新）**：`backend/.env` 连接串已带 `?charset=utf8mb4`；16 表已于同日经 `scripts/migrate_charset_utf8mb4.py` 转为 utf8mb4（见 4.5/6.3）。
 
 ### 1.4 驱动名的事实核查
 
@@ -492,14 +492,14 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 
 单用户研究场景没有审计/回收站需求，引入软删除只会让所有查询多一个 `WHERE is_deleted=0` 负担。
 
-### 4.5 字符集：实况为 **utf8mb3**（偏离 utf8mb4 约定，待修）
+### 4.5 字符集：**utf8mb4**（2026-09-23 已从 utf8mb3 迁移对齐约定）
 
 **设计意图**：标的名称、分类、错误摘要均为中文，且 `note`/`error_msg` 可能混入数据源返回的特殊字符，理论上 `VARCHAR` 侧应为 utf8mb4（4 字节，完整 BMP+增补平面），避免插入生僻字或 emoji 时报 `Incorrect string value`。
 
-**RDS 实况（2026-09-22 实测，见 6.3）**：16 张表**全部**为 `DEFAULT CHARSET=utf8mb3`（`utf8mb3_general_ci`），即 MySQL 的 3 字节 UTF-8，无法表示增补平面字符（多数 emoji、部分生僻字）。与意图不符的两个共同原因：
+**RDS 实况（2026-09-23 迁移后）**：16 张表已全部转换为 `utf8mb4_general_ci`（与原 utf8mb3_general_ci 同族，比较语义不变），库默认字符集同步调整为 utf8mb4——此后 `create_all` 新表自动继承 utf8mb4。**迁移前**的状态（留档）：16 张表全部 utf8mb3（3 字节 UTF-8，无法表示增补平面字符），成因有二：
 
 1. **ORM 模型未显式声明表级 `mysql_charset`**（`backend/app/models/` 下无任何 charset 声明），新表字符集完全继承 `stockdb` 库级默认值；
-2. **`.env` 的连接串未带 `?charset=utf8mb4`**（本文档 1.3 的示例带了，但真实 `.env` 没有），库默认也不是 utf8mb4。
+2. **`.env` 的连接串未带 `?charset=utf8mb4`**（本文档 1.3 的示例带了，真实 `.env` 当时没有）——**已于 2026-09-23 补齐**，连接层显式协商 utf8mb4。
 
 **隐蔽点**：连接串缺 charset 时 aiomysql/PyMySQL 会按 utf8mb4 与服务器协商，因此连接层与 `create_all` 均不报错；失败只发生在**写入 4 字节字符**时，表现为 `Incorrect string value` 而非连不上库。
 
@@ -601,6 +601,7 @@ K 线表存的是**未复权原始价 + `adj_factor` 复权因子列**；`adjust
 | 2026-09-22 | stockdb（阿里云 RDS MySQL 8.0.36） | **16 张表实况核对**：逐表 `SHOW CREATE TABLE` + `information_schema.TABLES`。列名/类型/可空性/命名唯一键/外键与 `ON DELETE CASCADE`/二级索引与本文档（进而与 ORM）**全部一致**；`users` 确有 `role`/`email`/`nickname`，`created_at` 为 `DEFAULT (now())`。**发现三处偏差并已修正本文档**：① 全部表字符集为 `utf8mb3` 而非文档声称的 utf8mb4（根因：`.env` 连接串未带 charset + 模型未声明 `mysql_charset`）；② `invitations` 存在 `created_by`/`used_by` 两个手建索引（ORM 未声明 `index=True`，非 create_all 产物）；③ 变更日志残留已撤下的 `user_identities` 幽灵条目。**未修**（需改连接串 + 存量 ALTER，见 4.5 修复方向） |
 | 核对工具 | `backend/scripts/inspect_rds_schema.py`（一次性诊断脚本，只读 `SHOW CREATE TABLE` + `information_schema`，不写数据；从 `.env` 读连接串）。可随时重跑复核 |
 | 2026-07-20 | stockdb（阿里云 RDS MySQL） | 14 张表结构与 ORM 比对一致（`DESCRIBE` + `SHOW INDEX` 逐表核对；`created_at`/`trained_at` 为 `DEFAULT_GENERATED now()`，`is_active` 映射 `tinyint(1)`） |
+| 2026-09-23 | stockdb（阿里云 RDS MySQL 8.0.36） | 字符集迁移复核：16 表全部 `utf8mb4_general_ci`（`scripts/migrate_charset_utf8mb4.py` CONVERT + 库默认调整，幂等复验通过）；连接串已带 `charset=utf8mb4`。 |
 | 2026-08-31 | 本文档重写 | 以 ORM 源码逐表静态核对为准（见 6.1），未直连数据库；驱动表述修正为 aiomysql 0.3.2 |
 
 ---
