@@ -4,6 +4,7 @@ import Login from '../views/Login.vue'
 import Register from '../views/Register.vue'
 import Dashboard from '../views/Dashboard.vue'
 import EtfView from '../views/EtfView.vue'
+import StockKlineView from '../views/StockKlineView.vue'
 import IndicatorView from '../views/IndicatorView.vue'
 import AdminView from '../views/AdminView.vue'
 import ProfileView from '../views/ProfileView.vue'
@@ -19,6 +20,7 @@ const router = createRouter({
       children: [
         { path: '', name: 'Dashboard', component: Dashboard },
         { path: 'etf', name: 'Etf', component: EtfView },
+        { path: 'stock', name: 'StockKline', component: StockKlineView },
         { path: 'indicators', name: 'Indicators', component: IndicatorView },
         { path: 'admin', name: 'Admin', component: AdminView },
         { path: 'profile', name: 'Profile', component: ProfileView },

@@ -3,10 +3,12 @@ import { ref, onMounted, onUnmounted, watch } from 'vue'
 import { createChart, ColorType, CandlestickSeries, HistogramSeries, IChartApi, createSeriesMarkers } from 'lightweight-charts'
 import type { Kline } from '../types/market'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   klines: Kline[]
   bands?: { from: string; to: string; state: number }[]
-}>()
+  /** 成交量副图: 新调用方(K 线页)传 true; 旧调用方(EtfView/Dashboard)不传则保持原状 */
+  showVolume?: boolean
+}>(), { showVolume: false })
 
 const container = ref<HTMLDivElement | null>(null)
 const chart = ref<IChartApi | null>(null)
@@ -79,6 +81,25 @@ function renderChart() {
       close: k.close,
     }))
   )
+
+  // 成交量副图: 独立 priceScale 贴在下方 25%, 按涨跌着色(与 EtfView 原布局兼容)
+  if (props.showVolume) {
+    const volumeSeries = chart.value.addSeries(HistogramSeries, {
+      priceFormat: { type: 'volume' },
+      priceScaleId: 'volume',
+      color: 'rgba(128,128,128,0.5)',
+    })
+    chart.value.priceScale('volume').applyOptions({
+      scaleMargins: { top: 0.78, bottom: 0 },
+    })
+    volumeSeries.setData(
+      props.klines.map((k) => ({
+        time: k.trade_date,
+        value: k.volume,
+        color: k.close >= k.open ? 'rgba(38,166,154,0.6)' : 'rgba(239,83,80,0.6)',
+      }))
+    )
+  }
 
   const markers = props.klines.map(k => {
     if (k.close > k.open) {

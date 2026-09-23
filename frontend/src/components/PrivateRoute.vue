@@ -8,6 +8,7 @@ import {
   LineChartOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
+  StockOutlined,
   TeamOutlined,
 } from '@ant-design/icons-vue'
 import { authState, restoreSession } from '../stores/auth'
@@ -27,6 +28,7 @@ const selectedKeys = computed(() => {
   if (typeof name === 'string') {
     if (name === 'Dashboard') return ['dashboard']
     if (name === 'Etf') return ['etf']
+    if (name === 'StockKline') return ['stock']
     if (name === 'Indicators') return ['indicators']
     if (name === 'Admin') return ['admin']
   }
@@ -46,6 +48,7 @@ async function handleLogout() {
 function handleMenuClick(e: any) {
   if (e.key === 'dashboard') router.push('/')
   else if (e.key === 'etf') router.push('/etf')
+  else if (e.key === 'stock') router.push('/stock')
   else if (e.key === 'indicators') router.push('/indicators')
   else if (e.key === 'admin') router.push('/admin')
 }
@@ -80,6 +83,10 @@ function handleMenuClick(e: any) {
           <a-menu-item key="etf">
             <FundOutlined />
             <span>ETF 数据</span>
+          </a-menu-item>
+          <a-menu-item key="stock">
+            <StockOutlined />
+            <span>个股 K 线</span>
           </a-menu-item>
           <a-menu-item key="indicators">
             <LineChartOutlined />
