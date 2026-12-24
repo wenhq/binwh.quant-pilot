@@ -1,0 +1,283 @@
+/*
+ * Tailwind v4 入口: 所有工具类 (含任意值类, 如 h-[320px]) 按需生成。
+ * 此前未引入此指令, 页面能用的工具类全部来自脚手架预编译 globals.css,
+ * 本项目新写的任意值类不在其中 → 不生成规则 → 容器高度塌陷等问题。
+ */
+@import "tailwindcss";
+
+/*
+ * 「行情纸面」主题 — 仅作用于 (app) 路由组 (包裹在 .qp-theme 内),
+ * /admin (脚手架 AdminUI) 与登录页保持 stack-ui 原生外观不受影响。
+ *
+ * 语义: 涨红 --qp-up / 跌绿 --qp-down (A股惯例), 藏蓝主色, 等宽数据, 宋体标题。
+ */
+.qp-theme {
+  --qp-up: #c13a36;
+  --qp-down: #157f52;
+
+  /*
+   * 利润流向图 (利润 = 绿, 支出 = 红, 参照 How X Makes Money):
+   * 节点色深、流带色浅 —— 两两拉开明度, 色觉障碍下也分得开; 文字用更深的同相色保证对比度。
+   * 收入来源四色按固定色序分配 (同一分项在各报告期同色), 其余灰。
+   */
+  --qp-flow-profit-node: #11693b;
+  --qp-flow-profit-ribbon: #229f5d;
+  --qp-flow-cost-node: #e27268;
+  --qp-flow-cost-ribbon: #fda297;
+  --qp-flow-revenue-node: #23262b;
+  --qp-flow-source-1: #257de0;
+  --qp-flow-source-2: #f2a600;
+  --qp-flow-source-3: #6a4ce2;
+  --qp-flow-source-4: #f47230;
+  --qp-flow-other: #8a9199;
+  --qp-flow-profit-text: #157f52;
+  --qp-flow-cost-text: #b23a31;
+
+  --color-background: #f4f5f1;
+  --color-foreground: #1d2420;
+  --color-card: #ffffff;
+  --color-card-foreground: #1d2420;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #1d2420;
+  --color-primary: #28518c;
+  --color-primary-foreground: #f7f8f5;
+  --color-secondary: #ecefec;
+  --color-secondary-foreground: #232b25;
+  --color-muted: #eef0ec;
+  --color-muted-foreground: #667060;
+  --color-accent: #e9ede8;
+  --color-accent-foreground: #232b25;
+  --color-destructive: #b23a31;
+  --color-destructive-foreground: #fdf6f4;
+  --color-success: #157f52;
+  --color-warning: #b07d2b;
+  --color-border: #d9dcd3;
+  --color-input: #d9dcd3;
+  --color-ring: #28518c;
+  --color-gradient-from: #28518c;
+  --color-gradient-to: #c13a36;
+
+  /* 终端感: 收紧圆角 (默认 0.625rem 偏圆润) */
+  --radius-lg: 6px;
+  --radius-md: 4px;
+  --radius-sm: 2px;
+  --radius-xl: 8px;
+
+  /* 宋体标题 (报头感); 正文保持系统无衬线 */
+  --font-heading: Georgia, 'Times New Roman', 'Songti SC', 'STSong', 'SimSun', serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  .qp-theme {
+    --qp-up: #e0655c;
+    --qp-down: #3fa97c;
+
+    /* 利润流向图暗色取值 (见上方浅色处的说明) */
+    --qp-flow-profit-node: #44b874;
+    --qp-flow-profit-ribbon: #169857;
+    --qp-flow-cost-node: #c93a30;
+    --qp-flow-cost-ribbon: #ad1915;
+    --qp-flow-revenue-node: #e8eae5;
+    --qp-flow-source-1: #338ced;
+    --qp-flow-source-2: #d28e05;
+    --qp-flow-source-3: #9887ef;
+    --qp-flow-source-4: #e76624;
+    --qp-flow-other: #98a295;
+    --qp-flow-profit-text: #3fa97c;
+    --qp-flow-cost-text: #e0655c;
+
+    --color-background: #171b18;
+    --color-foreground: #e8eae5;
+    --color-card: #1e231f;
+    --color-card-foreground: #e8eae5;
+    --color-popover: #1e231f;
+    --color-popover-foreground: #e8eae5;
+    --color-primary: #7aa2cd;
+    --color-primary-foreground: #101511;
+    --color-secondary: #262c27;
+    --color-secondary-foreground: #dfe3dd;
+    --color-muted: #262c27;
+    --color-muted-foreground: #98a295;
+    --color-accent: #242b26;
+    --color-accent-foreground: #dfe3dd;
+    --color-destructive: #d9695e;
+    --color-destructive-foreground: #160f0e;
+    --color-success: #3fa97c;
+    --color-warning: #caa15c;
+    --color-border: #2e342e;
+    --color-input: #2e342e;
+    --color-ring: #7aa2cd;
+    --color-gradient-from: #7aa2cd;
+    --color-gradient-to: #e0655c;
+  }
+}
+
+/* AdminUI 主题切换 (data-theme) 显式覆盖系统偏好 */
+:root[data-theme='dark'] .qp-theme {
+  --qp-up: #e0655c;
+  --qp-down: #3fa97c;
+
+  --qp-flow-profit-node: #44b874;
+  --qp-flow-profit-ribbon: #169857;
+  --qp-flow-cost-node: #c93a30;
+  --qp-flow-cost-ribbon: #ad1915;
+  --qp-flow-revenue-node: #e8eae5;
+  --qp-flow-source-1: #338ced;
+  --qp-flow-source-2: #d28e05;
+  --qp-flow-source-3: #9887ef;
+  --qp-flow-source-4: #e76624;
+  --qp-flow-other: #98a295;
+  --qp-flow-profit-text: #3fa97c;
+  --qp-flow-cost-text: #e0655c;
+
+  --color-background: #171b18;
+  --color-foreground: #e8eae5;
+  --color-card: #1e231f;
+  --color-card-foreground: #e8eae5;
+  --color-popover: #1e231f;
+  --color-popover-foreground: #e8eae5;
+  --color-primary: #7aa2cd;
+  --color-primary-foreground: #101511;
+  --color-secondary: #262c27;
+  --color-secondary-foreground: #dfe3dd;
+  --color-muted: #262c27;
+  --color-muted-foreground: #98a295;
+  --color-accent: #242b26;
+  --color-accent-foreground: #dfe3dd;
+  --color-destructive: #d9695e;
+  --color-destructive-foreground: #160f0e;
+  --color-success: #3fa97c;
+  --color-warning: #caa15c;
+  --color-border: #2e342e;
+  --color-input: #2e342e;
+  --color-ring: #7aa2cd;
+  --color-gradient-from: #7aa2cd;
+  --color-gradient-to: #e0655c;
+}
+
+:root[data-theme='light'] .qp-theme {
+  --qp-up: #c13a36;
+  --qp-down: #157f52;
+
+  /*
+   * 利润流向图 (利润 = 绿, 支出 = 红, 参照 How X Makes Money):
+   * 节点色深、流带色浅 —— 两两拉开明度, 色觉障碍下也分得开; 文字用更深的同相色保证对比度。
+   * 收入来源四色按固定色序分配 (同一分项在各报告期同色), 其余灰。
+   */
+  --qp-flow-profit-node: #11693b;
+  --qp-flow-profit-ribbon: #229f5d;
+  --qp-flow-cost-node: #e27268;
+  --qp-flow-cost-ribbon: #fda297;
+  --qp-flow-revenue-node: #23262b;
+  --qp-flow-source-1: #257de0;
+  --qp-flow-source-2: #f2a600;
+  --qp-flow-source-3: #6a4ce2;
+  --qp-flow-source-4: #f47230;
+  --qp-flow-other: #8a9199;
+  --qp-flow-profit-text: #157f52;
+  --qp-flow-cost-text: #b23a31;
+
+  --color-background: #f4f5f1;
+  --color-foreground: #1d2420;
+  --color-card: #ffffff;
+  --color-card-foreground: #1d2420;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #1d2420;
+  --color-primary: #28518c;
+  --color-primary-foreground: #f7f8f5;
+  --color-secondary: #ecefec;
+  --color-secondary-foreground: #232b25;
+  --color-muted: #eef0ec;
+  --color-muted-foreground: #667060;
+  --color-accent: #e9ede8;
+  --color-accent-foreground: #232b25;
+  --color-destructive: #b23a31;
+  --color-destructive-foreground: #fdf6f4;
+  --color-success: #157f52;
+  --color-warning: #b07d2b;
+  --color-border: #d9dcd3;
+  --color-input: #d9dcd3;
+  --color-ring: #28518c;
+  --color-gradient-from: #28518c;
+  --color-gradient-to: #c13a36;
+}
+
+/* 朱印: 品牌方章 (红底白字宋体「量」, 内嵌白色描边)。自包含字面量, 主题内外均可用 */
+.qp-seal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  background: #c13a36;
+  color: #fff;
+  font-family: Georgia, 'Songti SC', 'STSong', 'SimSun', serif;
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.45);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+/* 宋体标题工具类 (不依赖 .qp-theme 作用域) */
+.qp-serif {
+  font-family: Georgia, 'Times New Roman', 'Songti SC', 'STSong', 'SimSun', serif;
+}
+
+/*
+ * 研报监控页专用 (.qp-monitor, 仅挂载于 /admin/reports): 更冷的中性背景,
+ * 与行情页纸面区分, 呈监控仪器感。仅覆盖浅色两路 (系统浅色 / 显式亮色),
+ * 暗色规则 (更高特异性) 原样接管, 不受影响。
+ */
+@media (prefers-color-scheme: light) {
+  .qp-theme.qp-monitor {
+    --color-background: #f5f6f8;
+    --color-border: #dfe2e7;
+    --color-muted: #eef0f4;
+    --color-muted-foreground: #5c6470;
+  }
+}
+
+:root[data-theme='light'] .qp-theme.qp-monitor {
+  --color-background: #f5f6f8;
+  --color-border: #dfe2e7;
+  --color-muted: #eef0f4;
+  --color-muted-foreground: #5c6470;
+}
+
+/*
+ * 证券管理 (qp-register) — 登记簿入场: 报头 → 统计带 → 列表, 三段上浮。
+ * 仅在偏好非减弱动效时生效; 色彩语义不在 CSS 层加码 (冷静 = 只有墨与藏蓝)。
+ */
+@media (prefers-reduced-motion: no-preference) {
+  .qp-register [data-rise] {
+    animation: qp-rise 0.45s cubic-bezier(0.2, 0.7, 0.3, 1) both;
+  }
+  .qp-register [data-rise='2'] {
+    animation-delay: 0.07s;
+  }
+  .qp-register [data-rise='3'] {
+    animation-delay: 0.14s;
+  }
+}
+
+@keyframes qp-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+/*
+ * 登记簿侧栏 — 脚手架 NavLink 的激活态从实心藏蓝填充改为「左脊」:
+ * 灰底 + 2px 藏蓝内嵌竖线, 与页面报头书脊 / 表格悬停行同一语言。
+ * 经 data-slot="nav-link" 句柄覆盖 (静态管理页与 AdminUI catch-all 全生效);
+ * 本规则在 @layer 之外, 优先级高于脚手架的工具类, 无需!important。
+ */
+.qp-register [data-slot='nav-link'][data-active] {
+  background: var(--color-muted);
+  color: var(--color-primary);
+  box-shadow: inset 2px 0 0 0 var(--color-primary);
+}

@@ -1,0 +1,44 @@
+{
+  "name": "quant-pilot-next",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "pnpm generate && next build",
+    "clean": "rm -rf .turbo  .next .opensaas",
+    "start": "next start",
+    "generate": "opensaas generate",
+    "db:push": "prisma db push",
+    "migrate": "prisma migrate dev",
+    "migrate:deploy": "prisma migrate deploy",
+    "db:studio": "prisma studio"
+  },
+  "dependencies": {
+    "@opensaas/stack-auth": "^0.41.0",
+    "@opensaas/stack-core": "^0.41.0",
+    "@opensaas/stack-ui": "^0.41.0",
+    "@prisma/adapter-mariadb": "^7.9.1",
+    "@prisma/client": "^7.9.1",
+    "@tailwindcss/postcss": "^4.3.3",
+    "better-auth": "^1.7.1",
+    "decimal.js": "^10.6.0",
+    "lightweight-charts": "^5.2.1",
+    "next": "^16.2.10",
+    "postcss": "^8.5.26",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "tailwindcss": "^4.3.3"
+  },
+  "devDependencies": {
+    "@opensaas/stack-cli": "^0.41.0",
+    "@types/node": "^26.1.1",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@typescript/native": "npm:typescript@^7.0.2",
+    "dotenv": "^17.4.2",
+    "mariadb": "^3.5.4",
+    "prisma": "^7.9.1",
+    "tsx": "^4.23.11",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
+  }
+}

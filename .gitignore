@@ -1,0 +1,28 @@
+# dependencies
+node_modules
+
+# next.js
+.next
+out
+
+# generated
+.opensaas
+prisma/schema.prisma
+prisma/legacy/legacy-auth-backup.json
+prisma/legacy/system-settings-backup.json
+
+# env
+.env
+.env*.local
+
+# misc
+*.tsbuildinfo
+.DS_Store
+
+# local tooling / logs (not project code)
+.claude/
+logs/
+dev.log
+
+# database files (legacy sqlite)
+*.db
