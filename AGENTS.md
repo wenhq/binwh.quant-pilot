@@ -36,4 +36,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\gate.ps1
 - `docs/database-design.md` — 表结构真源说明
 - `docs/fin-data-caliber.md` — 财务口径（含估值口径）
 - `docs/deployment.md` — 部署（当前态 + 生产规划）
+- `..\binwh.stockdb-bridge\docs\data-contract.md` — 三仓共享 `stockdb` 数据契约（表所有权/口径/写入例外；仅本机开发环境有效，生产单仓克隆无此文件）
 
