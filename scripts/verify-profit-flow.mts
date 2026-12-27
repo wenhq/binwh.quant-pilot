@@ -1,514 +1,305 @@
-// 利润流向图模型回归 (lib/profit-flow.ts):
-// A. 纯函数: 典型拆解 / 节点守恒 / 小计缺失截断 / 亏损 / 负费用 / 减值归类 / 金融企业 / 随机一致性
-// B. 真实数据: 抽样全市场 (每 stride 只取 1 只) × 2012 年起全部报告期, 逐行校验守恒并统计「其他」桶大小
-// 运行方式 (必须在项目根):
-//   pnpm exec tsx --import ./scripts/tsx-server-only-hook.mts scripts/verify-profit-flow.mts [--stride 30] [--gallery <out.json>]
+// 利润流向图 (模型层) 回归:
+// A. 合成报表: 收入来源 / 毛利级 / 分红与利息拆分 / 特殊形态
+// B. 真实数据: 抽样股票全部报告期逐节点守恒
+// 运行: pnpm exec tsx --import ./scripts/tsx-server-only-hook.mts scripts/verify-profit-flow.mts [--stride 5]
 import 'dotenv/config'
-import { writeFileSync } from 'node:fs'
 import { prisma } from '../lib/prisma.ts'
-import { buildProfitFlow, fmtFlowAmount, type ProfitFlow, type ProfitFlowInput } from '../lib/profit-flow.ts'
+import { buildProfitFlow, type FlowNode, type ProfitFlow, type ProfitFlowInput } from '../lib/profit-flow.ts'
 
 const results: { label: string; ok: boolean }[] = []
 function check(label: string, ok: boolean, detail = ''): void {
   results.push({ label, ok })
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? `  (${detail})` : ''}`)
 }
-
 const YI = 1e8
-/** 亿元 → 元 (库内单位), 造测试数据用 */
-const yuan = (v: number | null): number | null => (v === null ? null : Math.round(v * YI))
-/** 与模型一致的配平精度 (亿元): 省略的零头合计不超过 min(50 万元, 营业总收入/400) */
-const floorOf = (f: ProfitFlow): number => {
-  const root = f.nodes.find((n) => n.role === 'trunk')
-  return Math.min(0.005, (root === undefined ? 0 : root.value) / 400) + 1e-9
-}
+const TOL = 1e-7
+type Rec = Record<string, number | null>
+/** 亿元 → 元 */
+const y = (o: Rec): Rec => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v === null ? null : Math.round(v * 1e8)]))
+const sum = (xs: number[]): number => xs.reduce((a, v) => a + v, 0)
+const nodeOf = (f: ProfitFlow, id: string): FlowNode | undefined => f.nodes.find((n) => n.id === id)
+const costLabels = (f: ProfitFlow): string[] => f.nodes.filter((n) => n.role === 'cost').map((n) => n.label)
+const hasCost = (f: ProfitFlow, label: string): boolean => costLabels(f).includes(label)
 
-/**
- * 节点守恒: 流入=流出=节点金额; 返回首个问题, null = 通过。
- * 进出与节点金额的差只允许在配平精度以内 (模型省略不画的零头); 最左端的主干是源头, 没有流入。
- */
+/** 逐节点守恒 + 流带相邻: 起点只比流出, 终点只比流入 */
 function flowProblem(f: ProfitFlow): string | null {
-  const dropped = floorOf(f)
-  const byId = new Map<string, (typeof f.nodes)[number]>()
-  for (const n of f.nodes) {
-    if (byId.has(n.id)) return `节点 id 重复 ${n.id}`
-    byId.set(n.id, n)
-    if (!(n.value > 0)) return `节点 ${n.id} 金额非正 ${n.value}`
-  }
-  const inn = new Map<string, number>()
-  const out = new Map<string, number>()
-  for (const l of f.links) {
-    const s = byId.get(l.source)
-    const t = byId.get(l.target)
-    if (s === undefined || t === undefined) return `悬空流带 ${l.source}→${l.target}`
-    if (t.column !== s.column + 1) return `流带不相邻 ${l.source}(${s.column})→${l.target}(${t.column})`
-    if (s.role === 'above' || t.role === 'below') return `流带方向异常 ${s.role}→${t.role}`
-    if (!(l.value > 0)) return `流带金额非正 ${l.source}→${l.target}`
-    inn.set(l.target, (inn.get(l.target) ?? 0) + l.value)
-    out.set(l.source, (out.get(l.source) ?? 0) + l.value)
+  const byId = new Map(f.nodes.map((n) => [n.id, n]))
+  if (byId.size !== f.nodes.length) return '节点 id 重复'
+  for (const lk of f.links) {
+    const s = byId.get(lk.source)
+    const t = byId.get(lk.target)
+    if (s === undefined || t === undefined) return `悬空流带 ${lk.source}→${lk.target}`
+    if (!(lk.value > 0)) return `非正流带 ${lk.source}→${lk.target}`
+    // 流入项自下方汇入正上方的小计 (同列, 纵向)
+    const vertical = s.column === t.column && s.role === 'inflow' && t.role === 'spine'
+    // 主干 → 下一主干 的利润带要跨过中间的支出列
+    const leap = s.role === 'spine' && t.role === 'spine' && t.column - s.column === 2
+    // (上一小计独自盖不住本级支出时, 补足支出的流入项挂在上一小计下方、向右流进支出项, 同属相邻 — 流带不回流)
+    if (t.column - s.column !== 1 && !vertical && !leap) return `流带不相邻 ${lk.source}→${lk.target}`
   }
   for (const n of f.nodes) {
-    const i = inn.get(n.id) ?? 0
-    const o = out.get(n.id) ?? 0
-    if (n.role === 'above' && Math.abs(i - n.value) > dropped) return `支出项 ${n.id} 进 ${i} 出 ${o} 值 ${n.value}`
-    if (n.role === 'below' && Math.abs(o - n.value) > dropped) return `流入项 ${n.id} 进 ${i} 出 ${o} 值 ${n.value}`
-    if (n.role === 'trunk') {
-      if (n.column > 0 && Math.abs(i - n.value) > dropped) return `小计 ${n.id} 进 ${i} 值 ${n.value}`
-      if (o > 1e-6 && Math.abs(o - n.value) > dropped) return `小计 ${n.id} 出 ${o} 值 ${n.value}`
-    }
+    const inn = sum(f.links.filter((l) => l.target === n.id).map((l) => l.value))
+    const out = sum(f.links.filter((l) => l.source === n.id).map((l) => l.value))
+    const hasIn = f.links.some((l) => l.target === n.id)
+    const hasOut = f.links.some((l) => l.source === n.id)
+    if (hasIn && Math.abs(inn - n.value) > TOL) return `${n.id} 流入 ${inn} ≠ ${n.value}`
+    if (hasOut && Math.abs(out - n.value) > TOL) return `${n.id} 流出 ${out} ≠ ${n.value}`
+    // 收入来源与流入项是起点 (只有流出); 没有收入来源时营业总收入自身是起点; 支出项是终点 (只有流入)
+    const origin = n.id === 'revenue' && f.source.kind === 'none'
+    if (!hasIn && n.role !== 'source' && n.role !== 'inflow' && !origin) return `${n.id} 没有流入`
+    // 支出项是终点 (只有流入)
+    if (!hasOut && n.role !== 'spine' && n.role !== 'cost') return `${n.id} 没有流出`
+    if (n.value <= 0) return `${n.id} 数值非正`
+  }
+  return null
+}
+const conservation = (f: ProfitFlow): string | null => {
+  for (const n of f.nodes) {
+    const inn = sum(f.links.filter((l) => l.target === n.id).map((l) => l.value))
+    const out = sum(f.links.filter((l) => l.source === n.id).map((l) => l.value))
+    if ((f.links.some((l) => l.target === n.id) && Math.abs(inn - n.value) > TOL) ||
+        (f.links.some((l) => l.source === n.id) && Math.abs(out - n.value) > TOL)) return `${n.id}`
   }
   return null
 }
 
-const nodeOf = (f: ProfitFlow, id: string) => f.nodes.find((n) => n.id === id)
-const labelsAbove = (f: ProfitFlow, col: number) =>
-  f.nodes.filter((n) => n.role === 'above' && n.column === col).sort((a, b) => a.seq - b.seq).map((n) => `${n.label} ${n.value}`)
-const labelsBelow = (f: ProfitFlow, col: number) =>
-  f.nodes.filter((n) => n.role === 'below' && n.column === col).sort((a, b) => a.seq - b.seq).map((n) => `${n.label} ${n.value}`)
-const hasNode = (f: ProfitFlow, role: 'above' | 'below', label: string, value: number): boolean =>
-  f.nodes.some((n) => n.role === role && n.label === label && Math.abs(n.value - value) < 1e-9)
+interface Mk {
+  statDate?: string
+  org?: string
+  rev?: Rec
+  fin?: Rec
+  inv?: Rec
+  profit?: Rec
+  cf?: Rec | null
+  extra?: Partial<ProfitFlowInput>
+}
+const mk = (p: Mk): ProfitFlowInput => ({
+  statDate: p.statDate ?? '2025-12-31',
+  meta: { org_type: p.org ?? '通用' },
+  revenue: y(p.rev ?? {}),
+  financialSpecial: y(p.fin ?? {}),
+  investmentIncome: y(p.inv ?? {}),
+  profit: y(p.profit ?? {}),
+  cashflowFinancing: p.cf === undefined || p.cf === null ? null : y(p.cf),
+  ...p.extra,
+})
+const SEG = [
+  { name: '甲产品', income: 55 * YI, tone: 0 },
+  { name: '乙产品', income: 30 * YI, tone: 1 },
+  { name: '丙产品', income: 10 * YI, tone: 2 },
+]
+const typical = mk({
+  rev: { overall_income: 100, overall_costs: 78, operations_costs: 60, operations_taxes_and_surcharges: 5, sales_fee: 5, manage_fee: 5, rd_expense: 2, financial_expenses: 1 },
+  inv: { other_income: 1, investment_income: 2, credit_impairment_income: -1, asset_impairment_income: -4 },
+  profit: { profit_from_operations: 20, non_operating_profit: 1, non_operating_expenses: 1, profit_before_tax: 20, minus_income_tax_expenses: 5, net_profit: 15, np_atsopc: 14, minority_interest_income: 1 },
+  cf: { cash_paid_of_distribution: 6 },
+  extra: { segments: SEG, segmentBasis: '按产品', dividendPaid: { amount: 4 * YI, detail: '2024年度每10股派40元' }, dividendPlan: '每10股派45元' },
+})
+const sourcesOf = (f: ProfitFlow): FlowNode[] => f.nodes.filter((n) => n.role === 'source')
+const near = (a: number, b: number): boolean => Math.abs(a - b) < 1e-6
 
-/** 通用企业样本 (亿元): 营业总收入 100 → 营业利润 25 → 利润总额 24 → 净利润 18 → 归母 15 → 分红 6 / 留存 9 */
-function genericSample(statDate = '2025-12-31'): ProfitFlowInput {
-  return {
-    statDate,
-    meta: { org_type: '通用' },
-    revenue: {
-      overall_income: yuan(100),
-      overall_costs: yuan(78),
-      operations_costs: yuan(60),
-      operations_taxes_and_surcharges: yuan(5),
-      sales_fee: yuan(5),
-      manage_fee: yuan(5),
-      rd_expense: yuan(2),
-      financial_expenses: yuan(1),
-    },
-    financialSpecial: {},
-    investmentIncome: { other_income: yuan(1), investment_income: yuan(2) },
-    profit: {
-      profit_from_operations: yuan(25),
-      non_operating_profit: yuan(1),
-      non_operating_expenses: yuan(2),
-      profit_before_tax: yuan(24),
-      minus_income_tax_expenses: yuan(6),
-      net_profit: yuan(18),
-      np_atsopc: yuan(15),
-      minority_interest_income: yuan(3),
-    },
-    cashflowFinancing: { cash_paid_of_distribution: yuan(6) },
-  }
-}
-
-/** 把样本的营业利润改成 op, 其后小计同步顺延 (营业外 +1 −2, 所得税 6, 少数股东 3, 分红 6) */
-function withOp(s: ProfitFlowInput, op: number): ProfitFlowInput {
-  const profit: Record<string, number | null> = { ...(isRec(s.profit) ? s.profit : {}) }
-  profit.profit_from_operations = yuan(op)
-  profit.profit_before_tax = yuan(op - 1)
-  profit.net_profit = yuan(op - 7)
-  profit.np_atsopc = yuan(op - 10)
-  return { ...s, profit }
-}
-function isRec(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v)
-}
-/** 改写样本的利润表科目 (亿元) */
-function withProfit(s: ProfitFlowInput, patch: Record<string, number | null>): ProfitFlowInput {
-  return { ...s, profit: { ...(isRec(s.profit) ? s.profit : {}), ...Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, yuan(v)])) } }
-}
-/** 改写样本的资产负债表外科目 (亿元) */
-function withSection<K extends 'revenue' | 'investmentIncome'>(s: ProfitFlowInput, key: K, patch: Record<string, number | null>): ProfitFlowInput {
-  const cur = s[key]
-  return { ...s, [key]: { ...(isRec(cur) ? cur : {}), ...Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, yuan(v)])) } }
-}
-
-// ===== A. 纯函数 =====
+// ===== A. 合成报表 =====
 {
-  const f = buildProfitFlow(genericSample())
-  check('A1 典型通用企业可画, 6 列无截断', f !== null && f.columns === 6 && f.tail.length === 0 && !f.deficit)
+  const f = buildProfitFlow(typical)
+  const p = f === null ? '模型返回 null' : flowProblem(f)
+  check('A1 典型企业: 成图, 逐节点守恒', p === null, p ?? `${f?.columns} 列 · ${f?.nodes.length} 节点`)
   if (f !== null) {
-    check('A1a 节点守恒', flowProblem(f) === null, flowProblem(f) ?? '')
-    check(
-      'A1b 成本项按报表顺序挂在营业利润上方',
-      labelsAbove(f, 1).join(' | ') === '营业成本 60 | 税金及附加 5 | 销售费用 5 | 管理费用 5 | 研发费用 2 | 财务费用 1',
-      labelsAbove(f, 1).join(' | '),
-    )
-    check('A1c 流入项挂在营业总收入下方', labelsBelow(f, 0).join(' | ') === '其他收益 1 | 投资收益 2', labelsBelow(f, 0).join(' | '))
-    check(
-      'A1d 各段支出/流入与分红段',
-      labelsAbove(f, 2).join() === '营业外支出 2' &&
-        labelsBelow(f, 1).join() === '营业外收入 1' &&
-        labelsAbove(f, 3).join() === '所得税费用 6' &&
-        labelsAbove(f, 4).join() === '少数股东损益 3' &&
-        labelsAbove(f, 5).join() === '分红及付息 6' &&
-        nodeOf(f, 'retained')?.value === 9,
-    )
-    check('A1e 小计取报表原值', nodeOf(f, 'op')?.value === 25 && nodeOf(f, 'parent')?.value === 15)
-    check(
-      'A1f 占比基数: 成本项→营业总收入, 流入项→营业利润',
-      f.nodes.find((n) => n.label === '营业成本')?.baseId === 'revenue' && f.nodes.find((n) => n.label === '其他收益')?.baseId === 'op',
-    )
-    check(
-      'A1g 主干流带: 收入→营业利润、营业利润→利润总额 均存在且为利润着色',
-      f.links.filter((l) => l.target === 'op' && l.source === 'revenue').length === 1 && !f.links.some((l) => l.kind === 'loss'),
-    )
+    const src = sourcesOf(f)
+    check('A1a 收入来源在最左列, 合计 = 营业总收入, 带分类名', src.length === 4 && src.every((n) => n.column === 0) && near(sum(src.map((n) => n.value)), 100) && f.source.kind === 'segment' && f.source.basis === '按产品', `${src.map((n) => `${n.label} ${n.value.toFixed(2)}`).join(' / ')}`)
+    check('A1b 营业总收入节点在来源右侧, 黑色收入节点', nodeOf(f, 'revenue')?.column === 1)
+    check('A1c 毛利成级: 营业成本单列, 毛利 = 收入 − 营业成本', near(nodeOf(f, 'gross')?.value ?? 0, 40) && (nodeOf(f, 'gross')?.sub ?? '').includes('40.00') && f.links.some((l) => l.source === 'revenue' && l.target === 'gross' && l.kind === 'profit') && costLabels(f).includes('营业成本'))
+    check('A1d 利润主干逐级递减到归母净利润', ['revenue', 'gross', 'op', 'np', 'parent'].every((id, i, ids) => i === 0 || (nodeOf(f, id)?.value ?? 0) < (nodeOf(f, ids[i - 1] ?? '')?.value ?? 0))), ['gross', 'op', 'np', 'parent'].map((id) => nodeOf(f, id)?.value.toFixed(1)).join(' → ')
+    check('A1e 分红 / 利息拆开, 留存 = 归母 − 分红 − 利息', hasCost(f, '分红') && hasCost(f, '利息') && !hasCost(f, '分红及付息') && near(nodeOf(f, 'retained')?.value ?? -1, 8) && nodeOf(f, 'retained')?.column === f.columns - 1, `分红 ${(f.nodes.find((n) => n.label === '分红')?.value ?? 0).toFixed(0)} · 利息 ${(f.nodes.find((n) => n.label === '利息')?.value ?? 0).toFixed(0)} · 留存 ${nodeOf(f, 'retained')?.value.toFixed(0)}`)
+    check('A1f 注释写明分红口径与本期分配方案', f.notes.some((n) => n.includes('除权除息日')) && f.notes.some((n) => n.includes('每10股派45元')))
   }
-
-  // 缺小计 → 截断, 其后小计进 tail (null 原样保留)
-  const f2 = buildProfitFlow(withProfit(genericSample(), { profit_before_tax: null }))
-  check(
-    'A2 利润总额缺失 → 截断且 tail 保留 null',
-    f2 !== null && f2.tail.length === 3 && f2.tail[0].label === '利润总额' && f2.tail[0].value === null && f2.tail[1].value === 18,
-    f2 === null ? 'null' : JSON.stringify(f2.tail),
-  )
-  const onlyRev = genericSample()
-  onlyRev.profit = {}
-  check('A2b 只有营业总收入 → 无可画 (null)', buildProfitFlow(onlyRev) === null)
-
-  // 亏损: 成本超过收入, 缺口进「亏损」节点
-  const loss = genericSample()
-  loss.revenue = { overall_income: yuan(100), overall_costs: yuan(110), operations_costs: yuan(110) }
-  loss.investmentIncome = {}
-  loss.profit = {
-    profit_from_operations: yuan(-10),
-    non_operating_expenses: yuan(2),
-    profit_before_tax: yuan(-12),
-    net_profit: yuan(-12),
-    np_atsopc: yuan(-12),
-  }
-  const f3 = buildProfitFlow(loss)
-  const lossNode = f3 === null ? undefined : f3.nodes.find((n) => n.kind === 'loss')
-  check(
-    'A3 亏损: 上一小计全部流向支出 + 亏损缺口 10',
-    f3 !== null && f3.deficit && lossNode?.value === 10 && lossNode?.role === 'below' && lossNode?.column === 0 && flowProblem(f3) === null,
-    f3 === null ? 'null' : (flowProblem(f3) ?? `${labelsBelow(f3, 0).join()} tail=${JSON.stringify(f3.tail)}`),
-  )
-  check(
-    'A3a 亏损后截断: tail 自营业利润起, 亏损流带着 loss 色',
-    f3 !== null && f3.tail.length === 4 && f3.tail[0].value === -10 && f3.tail[3].label === '归母净利润' && !f3.nodes.some((n) => n.id === 'op') &&
-      f3.links.some((l) => l.kind === 'loss' && l.target.startsWith('a1:')),
-  )
-  // 营业利润为正、利润总额为负: 缺口出现在第二段 (利润总额 −14 = 25 − 40 + 1)
-  const loss2 = withProfit(genericSample(), { non_operating_expenses: 40, profit_before_tax: -14, minus_income_tax_expenses: 0, net_profit: -14, np_atsopc: -14 })
-  const f3b = buildProfitFlow(loss2)
-  check(
-    'A3b 营业外支出过大 → 利润总额为负, 缺口 14 由亏损节点补足后截断',
-    f3b !== null && f3b.deficit && f3b.nodes.find((n) => n.kind === 'loss')?.value === 14 && f3b.tail[0].label === '利润总额' && f3b.tail[0].value === -14 && flowProblem(f3b) === null,
-    f3b === null ? 'null' : (flowProblem(f3b) ?? `${labelsAbove(f3b, 2).join()} / ${labelsBelow(f3b, 1).join()}`),
-  )
-
-  // 负财务费用 = 增项 (样本同时去掉其他增项: 营业利润 28 = 100 − 72)
-  const noGains = withSection(genericSample(), 'investmentIncome', { other_income: null, investment_income: null })
-  const f4 = buildProfitFlow(withOp(withSection(noGains, 'revenue', { financial_expenses: -5, overall_costs: 72 }), 28))
-  check(
-    'A4 财务费用为负 → 下方流入项「财务费用净收益」',
-    f4 !== null && labelsBelow(f4, 0).join() === '财务费用净收益 5' && labelsAbove(f4, 1).every((s) => !s.startsWith('财务费用 ')) && flowProblem(f4) === null,
-    f4 === null ? 'null' : labelsBelow(f4, 0).join(),
-  )
-
-  // 带符号减值键: 负数 → 支出项 (信用在资产之前); 营业利润 20 = 100 − 78 + 3 − 4 − 1
-  const f5 = buildProfitFlow(
-    withOp(withSection(genericSample(), 'investmentIncome', { investment_income: 2, asset_impairment_income: -4, credit_impairment_income: -1 }), 20),
-  )
-  check(
-    'A5 带符号减值: 负数 → 支出项「信用减值损失 1 / 资产减值损失 4」',
-    f5 !== null &&
-      labelsAbove(f5, 1).slice(-2).join('|') === '信用减值损失 1|资产减值损失 4' &&
-      labelsBelow(f5, 0).join('|') === '其他收益 1|投资收益 2' &&
-      flowProblem(f5) === null,
-    f5 === null ? 'null' : `${labelsAbove(f5, 1).join('|')} / ${labelsBelow(f5, 0).join('|')}`,
-  )
-
-  // 旧键 impairment_loss_on_assets: 位置与符号随报表格式变
-  const f6 = buildProfitFlow(
-    withOp(withProfit(withSection(genericSample('2016-12-31'), 'revenue', { overall_costs: 82 }), { impairment_loss_on_assets: 4 }), 21),
-  )
-  check(
-    'A6 旧格式行 (2016): 减值在营业总成本内 → 具名支出项「资产减值损失 4」, 无「其他成本费用」',
-    f6 !== null && labelsAbove(f6, 1).includes('资产减值损失 4') && !labelsAbove(f6, 1).some((s) => s.startsWith('其他')) && flowProblem(f6) === null,
-    f6 === null ? 'null' : `${labelsAbove(f6, 1).join('|')} / ${labelsBelow(f6, 0).join('|')}`,
-  )
-  const f6b = buildProfitFlow(
-    withOp(withProfit(withSection(genericSample('2025-12-31'), 'revenue', { overall_costs: 78, rd_expense: null }), { impairment_loss_on_assets: -4 }), 21),
-  )
-  check(
-    'A6b 新格式行 (旧键为负, 研发费用未采集): 支出项「资产减值损失 4」, 未采集的 2 进「其他成本费用」',
-    f6b !== null && labelsAbove(f6b, 1).includes('资产减值损失 4') && labelsAbove(f6b, 1).includes('其他成本费用 2') && flowProblem(f6b) === null,
-    f6b === null ? 'null' : `${labelsAbove(f6b, 1).join('|')} / ${labelsBelow(f6b, 0).join('|')}`,
-  )
-  const f6c = buildProfitFlow(
-    withOp(withProfit(withSection(genericSample('2016-12-31'), 'revenue', { overall_costs: 75 }), { impairment_loss_on_assets: -3 }), 28),
-  )
-  check(
-    'A6c 旧格式行, 减值为负 = 转回 → 流入项「资产减值转回 3」',
-    f6c !== null && labelsBelow(f6c, 0).join('|') === '资产减值转回 3|其他收益 1|投资收益 2' && flowProblem(f6c) === null,
-    f6c === null ? 'null' : `${labelsAbove(f6c, 1).join('|')} / ${labelsBelow(f6c, 0).join('|')}`,
-  )
-  const f6d = buildProfitFlow(withOp(withProfit(genericSample('2026-03-31'), { impairment_loss_on_assets: 3 }), 28))
-  check(
-    'A6d 新格式行, 旧键为正 = 转回 → 流入项「资产减值转回 3」',
-    f6d !== null && labelsBelow(f6d, 0).join('|') === '其他收益 1|投资收益 2|资产减值转回 3' && flowProblem(f6d) === null,
-    f6d === null ? 'null' : `${labelsAbove(f6d, 1).join('|')} / ${labelsBelow(f6d, 0).join('|')}`,
-  )
-  const f6e = buildProfitFlow(
-    withOp(withProfit(withSection(genericSample('2019-03-31'), 'revenue', { overall_costs: 82 }), { impairment_loss_on_assets: 4 }), 21),
-  )
-  check(
-    'A6e 新格式时期里的旧格式行: 勾稽反证 → 仍是支出项「资产减值损失 4」',
-    f6e !== null && labelsAbove(f6e, 1).includes('资产减值损失 4') && !labelsBelow(f6e, 0).some((s) => s.includes('减值')) && flowProblem(f6e) === null,
-    f6e === null ? 'null' : `${labelsAbove(f6e, 1).join('|')} / ${labelsBelow(f6e, 0).join('|')}`,
-  )
-  // 旧键与新键同时存在 → 以带符号键为准 (旧键不重复画)
-  const f6f = buildProfitFlow(
-    withOp(withProfit(withSection(genericSample(), 'investmentIncome', { asset_impairment_income: -4 }), { impairment_loss_on_assets: -4 }), 21),
-  )
-  check(
-    'A6f 新旧键并存 → 只画一次「资产减值损失 4」',
-    f6f !== null && f6f.nodes.filter((n) => n.label === '资产减值损失').length === 1 && flowProblem(f6f) === null,
-    f6f === null ? 'null' : labelsAbove(f6f, 1).join('|'),
-  )
-
-  // 无少数股东损益 → 净利润与归母合并; 分红 ≥ 归母 → 不拆
-  const f7 = buildProfitFlow(withProfit(genericSample(), { np_atsopc: 18, minority_interest_income: null }))
-  check(
-    'A7 无少数股东损益 → 合并为一个终点小计 (5 列)',
-    f7 !== null && f7.columns === 5 && nodeOf(f7, 'np')?.value === 18 && nodeOf(f7, 'np')?.detail !== null && nodeOf(f7, 'retained')?.value === 12,
-  )
-  const f8 = buildProfitFlow({ ...genericSample(), cashflowFinancing: { cash_paid_of_distribution: yuan(20) } })
-  check(
-    'A8 分红付息 ≥ 归母净利润 → 不拆留存, 写注释',
-    f8 !== null && nodeOf(f8, 'retained') === undefined && f8.columns === 5 && f8.notes.some((n) => n.includes('不低于归母净利润')),
-    f8 === null ? 'null' : `columns=${f8.columns} notes=${f8.notes.length}`,
-  )
-  const f8b = buildProfitFlow({ ...genericSample(), cashflowFinancing: null })
-  check('A8b 无现金流量表 → 不画分红段, 也不留注释', f8b !== null && nodeOf(f8b, 'retained') === undefined && f8b.notes.length === 0)
-
-  // 金融企业: 收入来源 + 营业支出
-  const bank: ProfitFlowInput = {
-    statDate: '2025-12-31',
-    meta: { org_type: '银行' },
-    revenue: {
-      overall_income: yuan(1000),
-      overall_costs: yuan(610),
-      operations_taxes_and_surcharges: yuan(10),
-      business_and_manage_fee: yuan(300),
-      manage_fee: yuan(300),
-      other_business_expense: yuan(15),
-    },
-    financialSpecial: { interests_net_income: yuan(600), commi_net_income: yuan(150) },
-    investmentIncome: { investment_income: yuan(150), credit_impairment_loss: yuan(285) },
-    profit: {
-      profit_from_operations: yuan(390),
-      non_operating_expenses: yuan(5),
-      profit_before_tax: yuan(385),
-      minus_income_tax_expenses: yuan(95),
-      net_profit: yuan(290),
-      np_atsopc: yuan(270),
-      minority_interest_income: yuan(20),
-    },
-    cashflowFinancing: { cash_paid_of_distribution: yuan(100) },
-  }
-  const f9 = buildProfitFlow(bank)
-  check(
-    'A9 银行: 收入来源在前, 营业支出具名, 不画分红段',
-    f9 !== null &&
-      f9.orgType === 'bank' &&
-      labelsBelow(f9, 0).join('|') === '净利息收入 600|手续费净收入 150|投资收益 150|其他收入净额 100' &&
-      nodeOf(f9, 'revenue')?.column === 1 &&
-      labelsAbove(f9, 2).join('|') === '税金及附加 10|业务及管理费 300|信用减值损失 285|其他业务成本 15' &&
-      nodeOf(f9, 'retained') === undefined &&
-      flowProblem(f9) === null,
-    f9 === null ? 'null' : `${labelsBelow(f9, 0).join('|')} / ${labelsAbove(f9, 2).join('|')} / ${flowProblem(f9) ?? ''}`,
-  )
-  const f10 = buildProfitFlow({ ...bank, financialSpecial: { interests_net_income: yuan(600), commi_net_income: yuan(300) } })
-  check(
-    'A9b 来源合计超出营业总收入 → 投资收益并回「投资收益及其他净额」',
-    f10 !== null && labelsBelow(f10, 0).join('|') === '净利息收入 600|手续费净收入 300|投资收益及其他净额 100' && flowProblem(f10) === null,
-    f10 === null ? 'null' : labelsBelow(f10, 0).join('|'),
-  )
-  const f11 = buildProfitFlow({
-    ...bank,
-    meta: { org_type: '保险' },
-    financialSpecial: { insurance_premiums_earned: yuan(800), commi_net_income: yuan(60), interests_net_income: yuan(40) },
-    investmentIncome: { investment_income: yuan(300), credit_impairment_loss: yuan(285) },
-    cashflowFinancing: null,
+  const lump = buildProfitFlow({ ...typical, dividendPaid: null, dividendPlan: null })
+  check('A2 无分红数据: 合并为「分红及付息」', lump !== null && hasCost(lump, '分红及付息') && !hasCost(lump, '利息'))
+  const noPlan = buildProfitFlow({ ...typical, dividendPaid: { amount: 0, detail: '' } })
+  check('A3 有分红数据但期内未实施分红: 只有「利息」', noPlan !== null && hasCost(noPlan, '利息') && !hasCost(noPlan, '分红') && near(sum(noPlan.links.filter((l) => l.target === 'retained').map((l) => l.value)), 8))
+  const capped = buildProfitFlow({ ...typical, dividendPaid: { amount: 9 * YI, detail: '' } })
+  check('A4 已实施分红大于分红付息现金: 分红按现金封顶并注释', capped !== null && near(sum(capped.links.filter((l) => l.target === 'retained').map((l) => l.value)), 8) && !hasCost(capped, '利息') && capped.notes.some((n) => n.includes('封顶')))
+  const bigDiv = buildProfitFlow({ ...typical, cashflowFinancing: y({ cash_paid_of_distribution: 20 }) })
+  check('A5 分红付息 ≥ 归母净利润: 不拆留存, 写注释', bigDiv !== null && nodeOf(bigDiv, 'retained') === undefined && bigDiv.notes.some((n) => n.includes('未拆分')))
+  const est = buildProfitFlow(mk({ rev: { overall_income: 100, operations_costs: 60, overall_costs: 78 }, profit: { profit_from_operations: 22, net_profit: 20, np_atsopc: 20 }, extra: { segmentFallback: { label: '2025年报', basis: '按产品', revenue: 80 * YI, items: SEG } } }))
+  check('A6 本期无主营构成: 按更早报告期折算并标注估算', est !== null && est.source.kind === 'estimate' && est.source.refLabel === '2025年报' && near(sum(sourcesOf(est).map((n) => n.value)), 100) && sourcesOf(est).every((n) => n.estimated === true) && est.notes.some((n) => n.includes('估算')))
+  const over = buildProfitFlow(mk({ rev: { overall_income: 100, operations_costs: 60 }, profit: { profit_from_operations: 40, net_profit: 40, np_atsopc: 40 }, extra: { segments: [{ name: '甲', income: 70 * YI }, { name: '乙', income: 50 * YI }], segmentBasis: '按行业' } }))
+  check('A7 来源合计超出营业总收入: 等比折算并注释', over !== null && near(sum(sourcesOf(over).map((n) => n.value)), 100) && over.notes.some((n) => n.includes('按比例折算')))
+  const plain = buildProfitFlow(mk({ rev: { overall_income: 100, operations_costs: 60 }, profit: { profit_from_operations: 40, net_profit: 40, np_atsopc: 40 } }))
+  check('A8 没有任何主营构成与分红: 不画来源, 无少数股东损益时合并终点', plain !== null && plain.source.kind === 'none' && plain.columns >= 4 && nodeOf(plain, 'revenue')?.column === 0 && nodeOf(plain, 'parent') === undefined && nodeOf(plain, 'np')?.sub?.includes('归母') === true && plain.tail.length === 0)
+  const deficit = mk({
+    rev: { overall_income: 100, overall_costs: 123, operations_costs: 105, sales_fee: 8, manage_fee: 6, rd_expense: 3, financial_expenses: 1 },
+    inv: { investment_income: 3, other_income: 2 },
+    profit: { profit_from_operations: -18, non_operating_profit: 4, non_operating_expenses: 1, profit_before_tax: -15, net_profit: -15, np_atsopc: -15 },
   })
-  check(
-    'A9c 保险公司: 已赚保费排最前; 来源合计超出 → 投资收益并回「投资收益及其他净额」',
-    f11 !== null &&
-      f11.orgType === 'insurer' &&
-      labelsBelow(f11, 0).join('|') === '已赚保费 800|手续费净收入 60|净利息收入 40|投资收益及其他净额 100' &&
-      flowProblem(f11) === null,
-    f11 === null ? 'null' : `${labelsBelow(f11, 0).join('|')} / ${flowProblem(f11) ?? ''}`,
-  )
-
-  check(
-    'A10 营业总收入为空/为零 → null',
-    buildProfitFlow({ ...genericSample(), revenue: {} }) === null && buildProfitFlow({ ...genericSample(), revenue: { overall_income: 0 } }) === null,
-  )
-
-  // 小体量公司 (收入 0.2 亿, 配平精度 = 收入/400 = 5 万元): 几万元的零头照样并入「其他」成项 / 保留一条具名, 不再整段省略
-  // (税金 0.003 与财务费用 0.002 不足具名门槛 0.01 → 并成「其他成本费用 0.005」; 其他收益 0.0015 是唯一流入 → 保留具名, 标签 <0.01)
-  const smallCo: ProfitFlowInput = {
-    statDate: '2025-12-31',
-    meta: { org_type: '通用' },
-    revenue: {
-      overall_income: yuan(0.2),
-      overall_costs: yuan(0.16),
-      operations_costs: yuan(0.1),
-      operations_taxes_and_surcharges: yuan(0.003),
-      sales_fee: yuan(0.02),
-      manage_fee: yuan(0.035),
-      financial_expenses: yuan(0.002),
+  const d = buildProfitFlow(deficit)
+  check('A9 亏损: 上一小计全部流向支出 + 亏损节点, 其后截断', d !== null && d.deficit && d.nodes.some((n) => n.kind === 'loss' && n.label === '亏损') && d.tail.some((t) => t.label === '净利润') && (conservation(d) ?? '') === '', d === null ? '' : `tail ${d.tail.map((t) => t.label).join('/')}`)
+  const bank = buildProfitFlow(mk({
+    org: '银行',
+    fin: { interests_net_income: 600, commi_net_income: 150 },
+    rev: { overall_income: 1000, overall_costs: 610, operations_taxes_and_surcharges: 10, business_and_manage_fee: 300, other_business_expense: 15 },
+    inv: { investment_income: 150, credit_impairment_income: -285 },
+    profit: { profit_from_operations: 390, profit_before_tax: 390, minus_income_tax_expenses: 90, net_profit: 300, np_atsopc: 300 },
+    cf: { cash_paid_of_distribution: 100 },
+    extra: { segments: SEG, dividendPaid: { amount: 50 * YI, detail: '' } },
+  }))
+  check('A10 银行: 收入来源取利润表科目, 不画毛利级与分红段', bank !== null && bank.source.kind === 'statement' && near(sum(sourcesOf(bank).map((n) => n.value)), 1000) && nodeOf(bank, 'gross') === undefined && nodeOf(bank, 'retained') === undefined && (conservation(bank) ?? '') === '', bank === null ? '' : sourcesOf(bank).map((n) => n.label).join('/'))
+  const micro = mk({
+    rev: { overall_income: 0.0103, operations_costs: 0.0012, operations_taxes_and_surcharges: 0.0003, sales_fee: 0.0004, manage_fee: 0.0055, rd_expense: 0.0008, financial_expenses: -0.0002 },
+    inv: { other_income: 0.0015 },
+    profit: { profit_from_operations: 0.004, non_operating_profit: 0.0004, non_operating_expenses: 0.0001, profit_before_tax: 0.0043, minus_income_tax_expenses: 0.0002, net_profit: 0.0041, np_atsopc: 0.0038, minority_interest_income: 0.0003 },
+  })
+  const m = buildProfitFlow(micro)
+  check('A11 微小公司 (收入百万元级): 逐节点严格守恒', m !== null && conservation(m) === null, m === null ? '' : `小计 ${m.nodes.filter((n) => n.role === 'spine').length} 个 · <0.01 的节点 ${m.nodes.filter((n) => n.value < 0.005).length} 个`)
+  check('A12 营业总收入缺失 → null', buildProfitFlow(mk({ rev: {} })) === null)
+  const bucketed = buildProfitFlow(mk({
+    rev: { overall_income: 100, operations_costs: 60, overall_costs: 78 },
+    profit: { profit_from_operations: 22, net_profit: 20, np_atsopc: 20 },
+    extra: {
+      segmentBasis: '按产品',
+      segments: [
+        { name: '甲产品', income: 60 * YI, tone: 0 },
+        { name: '乙产品', income: 25 * YI, tone: 1 },
+        { name: '其他(补充)', income: 13 * YI, bucket: true },
+        { name: '丙产品', income: 0.6 * YI, tone: 2 },
+      ],
     },
-    financialSpecial: {},
-    investmentIncome: { other_income: yuan(0.0015) },
-    profit: { profit_from_operations: yuan(0.0415), profit_before_tax: yuan(0.0415), net_profit: yuan(0.0412), np_atsopc: yuan(0.0412) },
-    cashflowFinancing: null,
-  }
-  const f12 = buildProfitFlow(smallCo)
+  }))
+  const bsrc = bucketed === null ? [] : sourcesOf(bucketed)
   check(
-    'A12 小体量公司: 配平精度随收入收紧, 几万元的零头并入「其他」成项',
-    f12 !== null && hasNode(f12, 'above', '其他成本费用', 0.005) && hasNode(f12, 'below', '其他收益', 0.0015) && flowProblem(f12) === null,
-    f12 === null ? 'null' : `${labelsAbove(f12, 1).join('|')} / ${labelsBelow(f12, 0).join('|')} / ${flowProblem(f12) ?? ''}`,
+    'A13 主营构成里的「其他(补充)」归入「其他」桶: 不具名、不占色序, 守恒',
+    bucketed !== null && !bsrc.some((n) => n.label === '其他(补充)') && near(sum(bsrc.map((n) => n.value)), 100) && near(bsrc.find((n) => n.label === '其他')?.value ?? 0, 15) && bsrc.filter((n) => n.label !== '其他').length === 2 && (conservation(bucketed) ?? '') === '',
+    bsrc.map((n) => `${n.label} ${n.value.toFixed(2)}`).join(' / '),
   )
+  const insurer = buildProfitFlow(mk({
+    org: '保险',
+    fin: { interests_net_income: 150, commi_net_income: 50, insurance_premiums_earned: 500 },
+    rev: { overall_income: 1000, overall_costs: 700, operations_taxes_and_surcharges: 20, business_and_manage_fee: 120, other_business_income: 100, other_business_expense: 30 },
+    inv: { investment_income: 200 },
+    profit: { profit_from_operations: 300, profit_before_tax: 300, minus_income_tax_expenses: 60, net_profit: 240, np_atsopc: 240 },
+  }))
+  const isrc = insurer === null ? [] : sourcesOf(insurer)
+  const iTones = isrc.filter((n) => n.tone !== null).map((n) => n.tone)
   check(
-    'A12b 金额标签: 两位小数, 不足 0.01 亿元写作 <0.01',
-    fmtFlowAmount(0.005) === '0.01' && fmtFlowAmount(0.0049) === '<0.01' && fmtFlowAmount(12.3) === '12.30' && fmtFlowAmount(0) === '0.00',
-    [0.005, 0.0049, 12.3, 0].map(fmtFlowAmount).join(' '),
+    'A14 保险: 五个具名收入来源不循环用色, 最小的一项并入「其他收入净额」',
+    insurer !== null && isrc.length === 5 && iTones.length === 4 && new Set(iTones).size === 4 && isrc.some((n) => n.label === '其他收入净额' && (n.detail ?? '').includes('手续费净收入')) && near(sum(isrc.map((n) => n.value)), 1000),
+    isrc.map((n) => `${n.label} ${n.value.toFixed(0)}#${n.tone ?? '-'}`).join(' / '),
   )
 
-  // 随机一致性: 随机造一份自洽的报表 (含负数科目、亏损、缺分红, 减值分别用带符号键 / 旧格式 / 新格式旧键表达),
-  // 模型必须逐节点守恒、不产生非正值, 且减值方向不画反
-  let seed = 20261223
-  const rnd = (): number => {
-    seed = (seed + 0x6d2b79f5) | 0
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-  const u = (a: number, b: number): number => a + (b - a) * rnd()
-  let fuzzFail: string | null = null
-  let fuzzDeficit = 0
-  let fuzzTail = 0
-  let fuzzNull = 0
-  let fuzzOldLoss = 0
-  let fuzzOldRev = 0
-  const TRIALS = 6000
-  for (let t = 0; t < TRIALS && fuzzFail === null; t++) {
-    const R = u(5, 8000)
-    const fin = rnd() < 0.15 ? -u(0, 0.05) * R : u(0, 0.08) * R
-    const cogs = u(0.2, 1.05) * R
-    const taxS = u(0, 0.12) * R
-    const sell = u(0, 0.2) * R
-    const admin = u(0, 0.15) * R
-    const gInv = rnd() < 0.3 ? -u(0, 0.08) * R : u(0, 0.1) * R
-    const gFv = rnd() < 0.5 ? -u(0, 0.06) * R : u(0, 0.04) * R
-    const gOth = rnd() < 0.5 ? 0 : u(0, 0.04) * R
-    const gAi = rnd() < 0.5 ? -u(0, 0.05) * R : u(0, 0.02) * R
-    // mode: 0 带符号键 (新格式) · 1 旧格式旧键 (减值在营业总成本内, 正=损失) · 2 新格式旧键 (总成本外, 负=损失)
-    const mode = rnd() < 0.5 ? 0 : rnd() < 0.5 ? 1 : 2
-    const hidden = rnd() < 0.5 ? u(0, 0.05) * R : 0
-    const rd = mode === 1 ? 0 : rnd() < 0.4 ? 0 : u(0, 0.12) * R
-    const toc = cogs + taxS + sell + admin + rd + fin + hidden + (mode === 1 ? -gAi : 0)
-    const op = R - toc + gInv + gFv + gOth + gAi
-    const nonIn = u(0, 0.03) * R
-    const nonOut = u(0, 0.04) * R
-    const pbt = op + nonIn - nonOut
-    const tax = rnd() < 0.1 ? -u(0, 0.05) * R : Math.max(pbt, 0) * u(0, 0.3)
-    const np = pbt - tax
-    const mi = rnd() < 0.3 ? 0 : (rnd() < 0.15 ? -1 : 1) * u(0, 0.4) * Math.max(np, 0)
-    const parent = np - mi
-    const div = rnd() < 0.4 ? null : rnd() < 0.25 ? u(0.8, 1.6) * Math.max(parent, 0.01) : u(0, 0.8) * Math.max(parent, 0.01)
-    const profit: Record<string, number | null> = {
-      profit_from_operations: yuan(op),
-      non_operating_profit: yuan(nonIn),
-      non_operating_expenses: yuan(nonOut),
-      profit_before_tax: yuan(pbt),
-      minus_income_tax_expenses: yuan(tax),
-      net_profit: yuan(np),
-      np_atsopc: yuan(parent),
-      minority_interest_income: mi === 0 ? null : yuan(mi),
-    }
-    const inv: Record<string, number | null> = { investment_income: yuan(gInv), fv_chg_income: yuan(gFv), other_income: gOth === 0 ? null : yuan(gOth) }
-    if (mode === 0) inv.asset_impairment_income = yuan(gAi)
-    else profit.impairment_loss_on_assets = yuan(mode === 1 ? -gAi : gAi)
-    const f = buildProfitFlow({
-      statDate: mode === 1 ? '2016-12-31' : mode === 2 ? '2025-12-31' : rnd() < 0.5 ? '2024-06-30' : '2016-09-30',
-      meta: { org_type: '通用' },
-      revenue: {
-        overall_income: yuan(R),
-        overall_costs: yuan(toc),
-        operations_costs: yuan(cogs),
-        operations_taxes_and_surcharges: yuan(taxS),
-        sales_fee: yuan(sell),
-        manage_fee: yuan(admin),
-        rd_expense: rd === 0 ? null : yuan(rd),
-        financial_expenses: yuan(fin),
-      },
-      financialSpecial: {},
-      investmentIncome: inv,
-      profit,
-      cashflowFinancing: div === null ? null : { cash_paid_of_distribution: yuan(div) },
-    })
-    if (f === null) {
-      fuzzNull++
-      continue
-    }
-    const problem = flowProblem(f)
-    if (problem !== null) {
-      fuzzFail = `trial ${t} (mode ${mode}): ${problem}`
-      break
-    }
-    // 画出的小计必须等于报表值 (取整到元后)
-    for (const [id, v] of [
-      ['op', op],
-      ['pbt', pbt],
-      ['np', np],
-      ['parent', parent],
-    ] as [string, number][]) {
-      const n = nodeOf(f, id)
-      if (n !== undefined && Math.abs(n.value - Math.round(v * YI) / YI) > 1e-9) fuzzFail = `trial ${t}: 小计 ${id} ${n.value} ≠ ${v}`
-    }
-    // 减值方向: 占总收入 ≥ 1% 时必须具名, 且损失在上、转回在下
-    if (Math.abs(gAi) >= 0.01 * R && op > 0.005 && f.nodes.some((n) => n.id === 'op')) {
-      const L = Math.round(Math.abs(gAi) * YI) / YI
-      const lossNode = f.nodes.find((n) => n.label === '资产减值损失')
-      const revNode = f.nodes.find((n) => n.label === '资产减值转回')
-      if (gAi < 0 && !(lossNode !== undefined && Math.abs(lossNode.value - L) < 1e-9 && revNode === undefined)) {
-        fuzzFail = `trial ${t} (mode ${mode}): 减值损失画错 ${JSON.stringify(f.nodes.filter((n) => n.label.includes('减值')).map((n) => `${n.role}:${n.label} ${n.value}`))} L=${L}`
-      }
-      if (gAi > 0 && !(revNode !== undefined && Math.abs(revNode.value - L) < 1e-9 && lossNode === undefined)) {
-        fuzzFail = `trial ${t} (mode ${mode}): 减值转回画错 ${JSON.stringify(f.nodes.filter((n) => n.label.includes('减值')).map((n) => `${n.role}:${n.label} ${n.value}`))} L=${L}`
-      }
-      if (mode !== 0) {
-        if (gAi < 0) fuzzOldLoss++
-        else fuzzOldRev++
-      }
-    }
-    if (f.deficit) fuzzDeficit++
-    if (f.tail.length > 0) fuzzTail++
-    if (f.links.some((l) => !Number.isFinite(l.value)) || f.nodes.some((n) => !Number.isFinite(n.value))) fuzzFail = `trial ${t}: NaN`
-  }
+  // ---- 上一小计独自盖不住本级支出: 毛利 40, 本级支出 56, 流入 20 → 营业利润 4 ----
+  const outOf = (f: ProfitFlow, id: string): ProfitFlow['links'] => f.links.filter((l) => l.source === id)
+  const into = (f: ProfitFlow, id: string): ProfitFlow['links'] => f.links.filter((l) => l.target === id)
+  const supp = buildProfitFlow(mk({
+    rev: { overall_income: 100, operations_costs: 60, overall_costs: 116, sales_fee: 20, manage_fee: 22, rd_expense: 8, financial_expenses: 6 },
+    inv: { other_income: 12, investment_income: 8 },
+    profit: { profit_from_operations: 4, net_profit: 4, np_atsopc: 4 },
+  }))
+  const suppIn = supp === null ? [] : supp.nodes.filter((n) => n.role === 'inflow')
+  const suppGross = supp === null ? undefined : nodeOf(supp, 'gross')?.column
   check(
-    `A11 随机 ${TRIALS} 份报表逐节点守恒且减值方向正确`,
-    fuzzFail === null,
-    fuzzFail ?? `亏损 ${fuzzDeficit} / 截断 ${fuzzTail} / 无可画 ${fuzzNull} / 旧键损失 ${fuzzOldLoss} / 旧键转回 ${fuzzOldRev}`,
+    'A15 流入项补足支出: 流入项挂在上一小计下方、向右流进支出项, 不回流',
+    supp !== null &&
+      flowProblem(supp) === null &&
+      suppIn.length === 2 &&
+      suppGross !== undefined &&
+      suppIn.every(
+        (n) =>
+          n.column === suppGross &&
+          n.baseId === 'gross' &&
+          outOf(supp, n.id).length > 0 &&
+          outOf(supp, n.id).every((l) => {
+            const t = nodeOf(supp, l.target)
+            return t !== undefined && t.role === 'cost' && t.column === suppGross + 1
+          }) &&
+          (n.detail ?? '').includes('补足支出'),
+      ) &&
+      into(supp, 'op').every((l) => l.source === 'gross') &&
+      near(sum(into(supp, 'op').map((l) => l.value)), 4),
+    supp === null ? '' : `${suppIn.map((n) => `${n.label} ${n.value.toFixed(0)}@列${n.column}`).join(' / ')} · 毛利→营业利润 ${sum(into(supp, 'op').map((l) => l.value)).toFixed(0)}`,
+  )
+  // ---- 补足后有富余、又没有恰好对齐的累加点: 毛利 10, 本级支出 20, 流入 40 → 营业利润 30; 流入拆成 10 (补足支出) + 30 (汇入小计) ----
+  const split = buildProfitFlow(mk({
+    rev: { overall_income: 100, operations_costs: 90, overall_costs: 110, sales_fee: 20 },
+    inv: { investment_income: 40 },
+    profit: { profit_from_operations: 30, net_profit: 30, np_atsopc: 30 },
+  }))
+  const splitIn = split === null ? [] : split.nodes.filter((n) => n.role === 'inflow')
+  const part = splitIn.find((n) => n.baseId === 'gross')
+  const whole = splitIn.find((n) => n.baseId === 'op')
+  check(
+    'A16 补足支出的流入项有富余: 拆成「补足支出」与「汇入小计」两段, 守恒',
+    split !== null &&
+      flowProblem(split) === null &&
+      splitIn.length === 2 &&
+      part !== undefined &&
+      whole !== undefined &&
+      near(part.value, 10) &&
+      near(whole.value, 30) &&
+      part.column === (nodeOf(split, 'gross')?.column ?? -1) &&
+      whole.column === (nodeOf(split, 'op')?.column ?? -2) &&
+      outOf(split, part.id).every((l) => l.target.startsWith('c')) &&
+      into(split, 'op').length === 1 &&
+      into(split, 'op')[0]?.source === whole.id &&
+      (part.detail ?? '').includes('补足支出') &&
+      (whole.detail ?? '').includes('已用于补足支出'),
+    split === null ? '' : splitIn.map((n) => `${n.label} ${n.value.toFixed(0)}@列${n.column}`).join(' / '),
+  )
+  // ---- 上一小计只差一点零头 (不足起画金额): 毛利 39.996, 本级支出 40, 流入 3 → 营业利润 2.996; 不动用流入项去补 ----
+  const sliver = buildProfitFlow(mk({
+    rev: { overall_income: 100, operations_costs: 60.004, overall_costs: 100.004, sales_fee: 40 },
+    inv: { investment_income: 3 },
+    profit: { profit_from_operations: 2.996, net_profit: 2.996, np_atsopc: 2.996 },
+  }))
+  const sliverIn = sliver === null ? [] : sliver.nodes.filter((n) => n.role === 'inflow')
+  const sliverCost = sliver === null ? undefined : sliver.nodes.find((n) => n.role === 'cost' && n.label !== '营业成本')
+  check(
+    'A17 上一小计只差一点零头: 零头从支出与流入里各扣掉, 流入项照常汇入小计',
+    sliver !== null &&
+      flowProblem(sliver) === null &&
+      sliverIn.length === 1 &&
+      sliverIn.every((n) => n.baseId === 'op' && outOf(sliver, n.id).every((l) => l.target === 'op')) &&
+      sliverCost !== undefined &&
+      near(sum(into(sliver, sliverCost.id).map((l) => l.value)), 39.996),
+    sliver === null ? '' : `营业成本外的支出 ${sliverCost === undefined ? '-' : sum(into(sliver, sliverCost.id).map((l) => l.value)).toFixed(3)} · ${sliverIn.map((n) => `${n.label} ${n.value.toFixed(3)}`).join(' / ')}`,
+  )
+
+  // ---- 财务费用为正: 普通支出, 不带「为负」说明; 为负: 转成流入项「财务费用净收益」并说明 ----
+  const finPos = buildProfitFlow(mk({
+    rev: { overall_income: 100, operations_costs: 60, overall_costs: 101, sales_fee: 20, manage_fee: 15, financial_expenses: 6 },
+    inv: { investment_income: 21 },
+    profit: { profit_from_operations: 20, net_profit: 20, np_atsopc: 20 },
+  }))
+  const finNeg = buildProfitFlow(mk({
+    rev: { overall_income: 100, operations_costs: 60, overall_costs: 89, sales_fee: 20, manage_fee: 15, financial_expenses: -6 },
+    inv: { investment_income: 9 },
+    profit: { profit_from_operations: 20, net_profit: 20, np_atsopc: 20 },
+  }))
+  const finNodes = (f: ProfitFlow | null): FlowNode[] => (f === null ? [] : f.nodes.filter((n) => n.label === '财务费用' || n.label === '财务费用净收益'))
+  const negativeNote = '报表财务费用为负'
+  check(
+    'A18 「财务费用为负」的说明只跟着为负的情形 (转成流入项) 走',
+    finPos !== null &&
+      finNeg !== null &&
+      flowProblem(finPos) === null &&
+      flowProblem(finNeg) === null &&
+      finNodes(finPos).length === 1 &&
+      finNodes(finPos)[0]?.role === 'cost' &&
+      !(finNodes(finPos)[0]?.detail ?? '').includes(negativeNote) &&
+      finNodes(finNeg).length === 1 &&
+      finNodes(finNeg)[0]?.role === 'inflow' &&
+      (finNodes(finNeg)[0]?.detail ?? '').includes(negativeNote),
+    [...finNodes(finPos), ...finNodes(finNeg)].map((n) => `${n.label}:${n.role}:${n.detail === null ? '无说明' : n.detail.includes(negativeNote) ? '带说明' : '无说明'}`).join(' / '),
   )
 }
 
-// ===== B. 真实数据 =====
+// ===== B. 真实数据抽样 =====
 {
-  const argN = (name: string, dflt: number): number => {
-    const i = process.argv.indexOf(name)
-    const v = i >= 0 ? Number(process.argv[i + 1]) : NaN
-    return Number.isFinite(v) && v > 0 ? v : dflt
-  }
-  const galleryPath = process.argv.includes('--gallery') ? process.argv[process.argv.indexOf('--gallery') + 1] : null
-  const stride = argN('--stride', 30)
-  const t0 = Date.now()
+  const i = process.argv.indexOf('--stride')
+  const v = i >= 0 ? Number(process.argv[i + 1]) : NaN
+  const stride = Number.isFinite(v) && v > 0 ? v : 5
   const stocks = await prisma.stock.findMany({ select: { code: true, name: true }, orderBy: { code: 'asc' } })
-  const picked = stocks.filter((s, i) => i % stride === 0)
+  const picked = stocks.filter((_, k) => k % stride === 0)
   const codes = picked.map((s) => s.code)
+  const names = new Map(picked.map((s) => [s.code, s.name]))
   const rows = await prisma.stmtIncome.findMany({
     where: { symbol: { in: codes }, statDate: { gte: '2012-01-01' } },
     select: { symbol: true, statDate: true, meta: true, revenue: true, financialSpecial: true, investmentIncome: true, profit: true },
@@ -518,10 +309,24 @@ function withSection<K extends 'revenue' | 'investmentIncome'>(s: ProfitFlowInpu
     select: { symbol: true, statDate: true, financing: true },
   })
   const cfMap = new Map(cfRows.map((r) => [`${r.symbol}@${r.statDate}`, r.financing]))
-  const names = new Map(picked.map((s) => [s.code, s.name]))
-
-  const build = (r: (typeof rows)[number]) =>
-    buildProfitFlow({
+  let drawable = 0
+  const bad = new Map<string, number>()
+  const samples: string[] = []
+  let worst = 0
+  const gapOf = (f: ProfitFlow, id: string): number => {
+    const nd = f.nodes.find((x) => x.id === id)
+    if (nd === undefined) return 0
+    const inn = sum(f.links.filter((l) => l.target === id).map((l) => l.value))
+    const out = sum(f.links.filter((l) => l.source === id).map((l) => l.value))
+    return Math.max(Math.abs(inn - nd.value), Math.abs(out - nd.value))
+  }
+  let withGross = 0
+  let withRetained = 0
+  let deficit = 0
+  let backward = 0
+  let supplemented = 0
+  for (const r of rows) {
+    const f = buildProfitFlow({
       statDate: r.statDate,
       meta: r.meta,
       revenue: r.revenue,
@@ -530,135 +335,26 @@ function withSection<K extends 'revenue' | 'investmentIncome'>(s: ProfitFlowInpu
       profit: r.profit,
       cashflowFinancing: cfMap.get(`${r.symbol}@${r.statDate}`) ?? null,
     })
-  const eraOf = (d: string): string => (d < '2017' ? '1.≤2016' : d < '2018-04' ? '2.2017~2018Q1' : d < '2020' ? '3.2018H2~2019' : '4.2020起')
-
-  // --debug 代码@报告期: 打印某一行利润表的流向拆解
-  const dbg = process.argv.indexOf('--debug')
-  if (dbg >= 0) {
-    const [code, date] = (process.argv[dbg + 1] ?? '').split('@')
-    const r = await prisma.stmtIncome.findFirst({
-      where: { symbol: code, statDate: date },
-      select: { symbol: true, statDate: true, meta: true, revenue: true, financialSpecial: true, investmentIncome: true, profit: true },
-    })
-    console.log(`\n调试 ${code}@${date}:`)
-    if (r === null) console.log('  未找到')
-    else {
-      console.log(`  ${JSON.stringify({ meta: r.meta, revenue: r.revenue, financialSpecial: r.financialSpecial, investmentIncome: r.investmentIncome, profit: r.profit })}`)
-      const f = build(r)
-      if (f === null) console.log('  → null')
-      else {
-        for (const n of f.nodes) console.log(`  节点 c${n.column} ${n.role}/${n.kind} #${n.seq} ${n.label} ${n.value} base=${n.baseId ?? '-'} ${n.detail ?? ''}`)
-        for (const l of f.links) console.log(`  流 ${l.source} → ${l.target} ${l.value} (${l.kind})`)
-        console.log(`  tail ${JSON.stringify(f.tail)} · notes ${f.notes.length} · deficit ${f.deficit} · problem ${flowProblem(f) ?? '无'}`)
-      }
-    }
+    if (f === null) continue
+    drawable++
+    if (f.nodes.some((n) => n.id === 'gross')) withGross++
+    if (f.nodes.some((n) => n.id === 'retained')) withRetained++
+    if (f.deficit) deficit++
+    const colOf = (id: string): number => f.nodes.find((n) => n.id === id)?.column ?? 0
+    if (f.links.some((l) => colOf(l.target) < colOf(l.source))) backward++
+    if (f.nodes.some((n) => n.role === 'inflow' && f.links.some((l) => l.source === n.id && l.target.startsWith('c')))) supplemented++
+    const p = conservation(f)
+    if (p === null) continue
+    worst = Math.max(worst, gapOf(f, p))
+    bad.set(p, (bad.get(p) ?? 0) + 1)
+    if (samples.length < 6) samples.push(`${names.get(r.symbol)} ${r.statDate} ${p} 偏差 ${(gapOf(f, p) * YI).toFixed(0)} 元`)
   }
-
-  let noFlow = 0
-  let conserved = 0
-  const problems: string[] = []
-  let deficit = 0
-  let tail = 0
-  let complete = 0
-  let withDiv = 0
-  const byOrg = new Map<string, { rows: number; flows: number; deficit: number; tail: number }>()
-  const bucketStats = new Map<string, number[]>()
-  const eraStats = new Map<string, { n: number; cost: number[]; gain: number[] }>()
-  let maxNodes = 0
-  let maxCols = 0
-  const defs: { code: string; date: string }[] = []
-  for (const r of rows) {
-    const f = build(r)
-    const org = f === null ? 'null' : f.orgType
-    const agg = byOrg.get(org) ?? { rows: 0, flows: 0, deficit: 0, tail: 0 }
-    agg.rows++
-    if (f === null) {
-      noFlow++
-      byOrg.set(org, agg)
-      continue
-    }
-    agg.flows++
-    const p = flowProblem(f)
-    if (p === null) conserved++
-    else if (problems.length < 12) problems.push(`${r.symbol}@${r.statDate}: ${p}`)
-    if (f.deficit) {
-      deficit++
-      agg.deficit++
-      defs.push({ code: r.symbol, date: r.statDate })
-    }
-    if (f.tail.length > 0) {
-      tail++
-      agg.tail++
-    } else complete++
-    if (f.nodes.some((n) => n.id === 'retained')) withDiv++
-    maxNodes = Math.max(maxNodes, f.nodes.length)
-    maxCols = Math.max(maxCols, f.columns)
-    const rev = f.nodes.find((n) => n.id === 'revenue')
-    if (rev !== undefined) {
-      const es = eraStats.get(eraOf(r.statDate)) ?? { n: 0, cost: [], gain: [] }
-      es.n++
-      let c = 0
-      let g = 0
-      for (const n of f.nodes) {
-        if (n.label.startsWith('其他') || n.label.includes('净额')) {
-          const arr = bucketStats.get(n.label) ?? []
-          arr.push(n.value / rev.value)
-          bucketStats.set(n.label, arr)
-          if (n.column === rev.column + 1) {
-            if (n.role === 'above') c += n.value / rev.value
-            else g += n.value / rev.value
-          }
-        }
-      }
-      es.cost.push(c)
-      es.gain.push(g)
-      eraStats.set(eraOf(r.statDate), es)
-    }
-    byOrg.set(org, agg)
-  }
-  const pct = (a: number, b: number): string => `${a} (${b > 0 ? ((a / b) * 100).toFixed(1) : '0.0'}%)`
-  console.log(`\n真实数据: ${codes.length} 只 × 2012 起 → ${rows.length} 行 (耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s)`)
-  for (const [org, a] of byOrg) {
-    console.log(`  ${org}: 行 ${a.rows}, 可画 ${a.flows}, 完整 ${a.flows - a.tail}, 截断 ${a.tail}, 其中亏损 ${a.deficit}`)
-  }
-  console.log(`  无可画: ${noFlow} · 守恒: ${conserved}/${rows.length - noFlow} · 含分红段: ${withDiv} · 最多节点 ${maxNodes} · 最多列 ${maxCols}`)
-  for (const p of problems) console.log(`  守恒问题: ${p}`)
-  const q = (arr: number[], k: number): number => {
-    const s = [...arr].sort((a, b) => a - b)
-    return s[Math.min(s.length - 1, Math.floor(s.length * k))]
-  }
-  const bucketRows = [...bucketStats.entries()].sort((a, b) => b[1].length - a[1].length)
-  for (const [label, arr] of bucketRows) {
-    console.log(
-      `  桶「${label}」出现 ${arr.length} 次, 占营业总收入: 中位 ${(q(arr, 0.5) * 100).toFixed(2)}% · p90 ${(q(arr, 0.9) * 100).toFixed(2)}% · 最大 ${(q(arr, 1) * 100).toFixed(2)}%`,
-    )
-  }
-  for (const era of [...eraStats.keys()].sort()) {
-    const e = eraStats.get(era)
-    if (e === undefined) continue
-    console.log(
-      `  第一段「其他」(通用+金融, 按报告期) ${era}: ${e.n} 行 · 支出侧 中位 ${(q(e.cost, 0.5) * 100).toFixed(2)}% / p90 ${(q(e.cost, 0.9) * 100).toFixed(2)}%`
-        + ` · 流入侧 中位 ${(q(e.gain, 0.5) * 100).toFixed(2)}% / p90 ${(q(e.gain, 0.9) * 100).toFixed(2)}%`,
-    )
-  }
-  check('B1 抽样至少 100 只', codes.length >= 100, `${codes.length} 只`)
-  check('B2 可画比例 ≥ 80%', rows.length > 0 && (rows.length - noFlow) / rows.length >= 0.8, pct(rows.length - noFlow, rows.length))
-  check('B3 可画行全部逐节点守恒', problems.length === 0, `${conserved}/${rows.length - noFlow}`)
-  check('B4 出现过完整四段 (无截断) 与亏损截断两种形态', complete > 0 && deficit > 0, `完整 ${complete} · 亏损 ${deficit}`)
-
-  if (galleryPath !== null) {
-    const curated = ['600519', '000333', '300750', '601857', '601668', '000001', '601688', '601318', '600999']
-    const want = new Set(curated.map((c) => `${c}@2025-12-31`))
-    for (const c of curated) want.add(`${c}@2026-09-30`)
-    for (const c of curated) want.add(`${c}@2026-03-31`)
-    for (const d of defs.slice(0, 3)) want.add(`${d.code}@${d.date}`)
-    const gallery = rows
-      .filter((r) => want.has(`${r.symbol}@${r.statDate}`))
-      .map((r) => ({ code: r.symbol, name: names.get(r.symbol) ?? null, statDate: r.statDate, flow: build(r) }))
-      .filter((g) => g.flow !== null)
-    writeFileSync(galleryPath, JSON.stringify(gallery), 'utf8')
-    console.log(`  样例集 ${gallery.length} 条 → ${galleryPath}`)
-  }
+  console.log(`\n真实数据: ${picked.length} 只 × 2012 起 → ${rows.length} 行, 可画 ${drawable}; 含毛利级 ${withGross} · 含分红付息段 ${withRetained} · 亏损截断 ${deficit} · 流入项补足支出 ${supplemented} · 回流 ${backward}`)
+  check('B1 抽样至少 500 只且 5000 行可画', picked.length >= 500 && drawable >= 5000, `${picked.length} 只 · ${drawable} 行`)
+  check('B2 可画比例 ≥ 99%', drawable / rows.length >= 0.99, `${((drawable / rows.length) * 100).toFixed(1)}%`)
+  check('B3 可画行全部逐节点守恒', bad.size === 0, bad.size === 0 ? '' : `最大偏差 ${(worst * YI).toFixed(0)} 元; ${sum([...bad.values()])} 行: ${[...bad.entries()].slice(0, 5).map(([k, n]) => `${k}×${n}`).join(' · ')} | ${samples.join(' | ')}`)
+  check('B4 毛利级与亏损截断两种形态都出现过', withGross > drawable * 0.5 && deficit > 0, `毛利级 ${((withGross / drawable) * 100).toFixed(0)}% · 亏损 ${deficit}`)
+  check('B5 流带一律自左向右 (没有回流)', backward === 0, `${backward} 行`)
 }
 
 console.log('\n==== 汇总 ====')

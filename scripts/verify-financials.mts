@@ -133,6 +133,32 @@ function check(label: string, ok: boolean, detail = ''): void {
     })
   check('B13 流向图逐节点进出守恒', flow !== null && flow !== undefined && conservationOk(flow))
 
+  // 主营构成 → 收入来源: 「其中：…」细分不单列, 「其他(补充)」归入「其他」; 季报未披露主营构成时借最近一期的结构并标注估算
+  const sourcesOfFlow = (f: NonNullable<typeof flow>): typeof f.nodes => f.nodes.filter((n) => n.role === 'source')
+  const mdFlow = (await getFinancialOverview('000333', '2026-06-30')).current?.flow ?? null
+  const mdSrc = mdFlow === null ? [] : sourcesOfFlow(mdFlow)
+  check(
+    'B14 主营构成 (美的 2026中报): 来源不含「其中」细分与「其他(补充)」, 合计 = 营业总收入',
+    mdFlow !== null && mdFlow.source.kind === 'segment' && mdSrc.length >= 3 && mdSrc.every((n) => !/^其中/.test(n.label) && n.label !== '其他(补充)' && n.estimated !== true) && Math.abs(mdSrc.reduce((a, n) => a + n.value, 0) - mdFlow.revenue) < 1e-6,
+    mdSrc.map((n) => `${n.label} ${n.value.toFixed(2)}`).join(' / '),
+  )
+  const mqFlow = (await getFinancialOverview('000333', '2026-09-30')).current?.flow ?? null
+  const mqSrc = mqFlow === null ? [] : sourcesOfFlow(mqFlow)
+  check(
+    'B15 三季报未披露主营构成: 借最近一期结构折算, 来源全部标注估算',
+    mqFlow !== null && mqFlow.source.kind === 'estimate' && mqFlow.source.refLabel === '2026年中报' && mqSrc.length >= 2 && mqSrc.every((n) => n.estimated === true) && Math.abs(mqSrc.reduce((a, n) => a + n.value, 0) - mqFlow.revenue) < 1e-6 && mqFlow.notes.some((n) => n.includes('估算')),
+    `${mqFlow?.source.kind ?? '-'} ${mqFlow?.source.refLabel ?? ''} · ${mqSrc.map((n) => `${n.label} ${n.value.toFixed(2)}`).join(' / ')}`,
+  )
+  const mtFlow = (await getFinancialOverview('600519', '2026-09-30')).current?.flow ?? null
+  const mtCost = (label: string): number | undefined => mtFlow?.nodes.find((n) => n.role === 'cost' && n.label === label)?.value
+  const mtRetained = mtFlow?.nodes.find((n) => n.id === 'retained')?.value
+  const mtParent = mtFlow?.nodes.find((n) => n.id === 'parent')?.value ?? mtFlow?.nodes.find((n) => n.id === 'np')?.value
+  check(
+    'B16 分红与利息拆开 (茅台 2026三季报): 留存 = 归母 − 分红 − 利息',
+    mtCost('分红') !== undefined && mtCost('分红') > 0 && mtCost('利息') !== undefined && mtCost('利息') > 0 && mtCost('分红及付息') === undefined && mtRetained !== undefined && mtParent !== undefined && Math.abs(mtParent - (mtCost('分红') ?? 0) - (mtCost('利息') ?? 0) - mtRetained) < 1e-6 && mtFlow?.notes.some((n) => n.includes('除权除息日')) === true,
+    `归母 ${mtParent?.toFixed(2)} · 分红 ${mtCost('分红')?.toFixed(2)} · 利息 ${mtCost('利息')?.toFixed(2)} · 留存 ${mtRetained?.toFixed(2)}`,
+  )
+
   // 缺节容忍: 找一期三表不全的数据源直接断言 sections.empty 逻辑已覆盖; 这里断言空节 rows=0
   const emptySections = [...(cur?.income ?? []), ...(cur?.balance ?? []), ...(cur?.cashflow ?? [])].filter((s) => s.empty)
   check('B8 空节 rows 为空且 empty=true', emptySections.every((s) => s.rows.length === 0), `empty=${emptySections.length}`)

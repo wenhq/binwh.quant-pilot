@@ -5,7 +5,9 @@
  *   左侧收入来源 ─→ 营业总收入 ─营业成本─→ 毛利 ─费用与减值 (+其他收益等)─→ 营业利润
  *   ─营业外支出与所得税 (+营业外收入)─→ 净利润 ─少数股东损益─→ 归母净利润 ─分红·利息─→ 留存收益
  *   · 利润主干 (spine) 自左向右逐级变细; 每一级的支出项 (cost) 从上一级的下方流出, 落到主干下方的支出节点
- *   · 流入项 (inflow) 是该级小计之外的增项 (其他收益、投资收益、营业外收入…), 自下方汇入小计; 亏损缺口也在这一侧
+ *   · 流入项 (inflow) 是该级小计之外的增项 (其他收益、投资收益、营业外收入…), 自下方汇入小计; 亏损缺口也在这一侧;
+ *     上一小计独自盖不住本级支出时, 流入项按自上而下的顺序先补足支出 (挂在上一小计下方, 向右流进支出项, 不回流),
+ *     没用上的才汇入小计 (见 supplementPlan)
  *   · 金融企业 (银行/证券/保险) 没有毛利级, 收入来源改按利润表科目拆 (利息净收入/手续费净收入/已赚保费/投资收益)
  *
  * 口径纪律:
@@ -100,6 +102,8 @@ export interface FlowSegmentInput {
   income: number
   /** 色序 0–3 (按名称在各报告期稳定分配); 缺省由模型按本期排名补 */
   tone?: number | null
+  /** 本身就是「其他」的分项 (如「其他(补充)」「其他业务」): 归入「其他」桶, 不具名、不占色序 */
+  bucket?: boolean
 }
 
 /** 估算收入来源时参照的更早报告期 */
@@ -143,6 +147,8 @@ const EPS = 0.005
 const MIN_SHARE = 0.01
 /** 浮点配平容差 (亿元) */
 const TOL = 1e-9
+/** 配平收尾可吞的零头上限 (亿元): fold 省略的小「其他」桶并回最后一条已画线, 两位小数显示不变 */
+const SMOOTH_CAP = 0.01
 /**
  * 配平精度 (亿元): 省略的零头合计不超过它。默认取 EPS; 营业收入不足 2 亿元时按收入等比收紧 ——
  * 版式的定标上限是营业总收入条 440px 高, 即 1px 最多代表收入的 1/400, 零头若仍按 50 万元计,
@@ -224,6 +230,10 @@ const fixedCost = (label: string, value: number | null, flip?: string, detail?: 
   ...cost(label, value, flip, detail),
   fixed: true,
 })
+
+/** 说明只在科目为负、翻转到对侧时才成立 (例: 财务费用为负是利润增项); 为正时是普通支出, 不带说明 */
+const signedCost = (label: string, value: number | null, flip: string, flippedDetail: string): Item =>
+  value !== null && value < 0 ? fixedCost(label, value, flip, flippedDetail) : fixedCost(label, value, flip)
 
 /** 科目按符号拆成流出 / 流入 (保持报表顺序); |值| 不足 eps 的按 0 处理 */
 function split(items: Item[], eps: number): { out: Line[]; inn: Line[] } {
@@ -372,17 +382,21 @@ interface SourceLine {
  */
 function segmentSources(items: FlowSegmentInput[], revenue: number, eps: number, notes: string[]): SourceLine[] | null {
   const pos: SourceLine[] = []
+  // 本身就是「其他」的分项 (其他(补充) 等): 直接归入「其他」桶, 不参与具名与色序
+  const seeds: SourceLine[] = []
   for (const it of items) {
     if (!Number.isFinite(it.income) || it.income <= 0) continue
     const tone = it.tone
-    pos.push({
+    const line: SourceLine = {
       label: it.name,
       value: it.income / YI,
       detail: null,
       tone: typeof tone === 'number' && tone >= 0 && tone < SOURCE_MAX ? Math.floor(tone) : null,
-    })
+    }
+    if (it.bucket === true) seeds.push(line)
+    else pos.push(line)
   }
-  const sum = total(pos.map((l) => l.value))
+  const sum = total(pos.map((l) => l.value)) + total(seeds.map((l) => l.value))
   if (sum <= eps) return null
   let k = 1
   if (sum > revenue + eps) {
@@ -390,6 +404,7 @@ function segmentSources(items: FlowSegmentInput[], revenue: number, eps: number,
     notes.push('主营构成各分项合计大于营业总收入，收入来源已按比例折算。')
   }
   for (const l of pos) l.value *= k
+  for (const l of seeds) l.value *= k
   const rest = revenue - k * sum
   pos.sort((a, b) => b.value - a.value)
   const min = Math.max(revenue * SOURCE_MIN_SHARE, EPS)
@@ -398,7 +413,7 @@ function segmentSources(items: FlowSegmentInput[], revenue: number, eps: number,
   const first = pos[0]
   if (named.length === 0 && first !== undefined) named.push(first)
   const small = pos.filter((l) => !named.includes(l))
-  const bucket = total(small.map((l) => l.value)) + Math.max(rest, 0)
+  const bucket = total(small.map((l) => l.value)) + total(seeds.map((l) => l.value)) + Math.max(rest, 0)
   const parts = small.map((l) => l.label)
   if (rest >= eps) parts.push('其他业务收入')
   // 色序补位: 没有稳定色序的具名来源, 用本期尚未占用的最小色序
@@ -454,8 +469,6 @@ interface Ctx {
   orgType: FlowOrgType
   /** 营业总收入 (亿元) */
   revenue: number
-  /** 下一个可用列号 */
-  column: number
 }
 
 interface Trunk {
@@ -483,8 +496,9 @@ interface StageSpec {
 
 /**
  * 顺序配平: 供给 = [上一小计, 流入项…, (亏损)], 需求 = [支出项 (自上而下), 本小计]。
- * 支出项自最上一条起由上一小计供给, 上一小计用完再轮到流入项 — 供给方与需求方都自上而下对应,
- * 常规情形下流带互不交叉; 本小计拿供给的余数, 保证每个节点进出严格相等。
+ * 支出项自最上一条起依次由供给方供给 — 供给方与需求方都自上而下对应, 常规情形下流带互不交叉;
+ * 本小计拿供给的余数, 保证每个节点进出严格相等。
+ * 上一小计独自盖不住本级支出的情形先经 supplementPlan 分配 (补足支出的流入项改挂到上一小计下方), 再回到这里配平。
  */
 function fill(ctx: Ctx, supplies: FlowNode[], sinks: FlowNode[], trunk: FlowNode | null): void {
   const left = supplies.map((n) => n.value)
@@ -518,6 +532,73 @@ function fill(ctx: Ctx, supplies: FlowNode[], sinks: FlowNode[], trunk: FlowNode
   }
 }
 
+const withDetail = (base: string | null, more: string): string => (base === null ? more : `${base}；${more}`)
+
+/** 上一小计独自盖不住本级支出时, 流入项的去向 */
+interface Supplement {
+  /** 流进支出项的流入项 (已改挂到上一小计下方) */
+  toCosts: FlowNode[]
+  /** 汇入本小计的流入项 */
+  toTrunk: FlowNode[]
+}
+
+/**
+ * 上一小计独自盖不住本级支出 (支出合计 > 上一小计) 时流入项的去向。
+ * 流入项按自上而下的顺序累加, 取到「支出合计 − 上一小计」够为止: 取到的流入项挂在上一小计下方, 向右流进支出项的下半段
+ * (流带不回流、不穿标签); 上一小计只支付支出项的上半段, 余额留在主干上; 没取到的流入项照常汇入本小计底部。
+ * 照此取到的流入项合计会超出支出项装得下的部分时 (没有恰好对齐的累加点), 最后一条拆成「补足支出」与「汇入小计」两段。
+ * 返回 null = 上一小计独自盖得住 (或没有流入项可用), 照常规配平。
+ */
+function supplementPlan(
+  prev: FlowNode,
+  costs: FlowNode[],
+  inflows: FlowNode[],
+  trunk: string,
+  revenue: number,
+  eps: number,
+): Supplement | null {
+  const costTotal = total(costs.map((n) => n.value))
+  const need = costTotal - prev.value
+  if (need <= eps || inflows.length === 0) return null
+  const toCosts: FlowNode[] = []
+  const toTrunk: FlowNode[] = []
+  let paid = 0
+  for (const g of inflows) {
+    if (paid >= need - TOL) {
+      toTrunk.push(g)
+    } else if (paid + g.value <= costTotal + TOL) {
+      toCosts.push({
+        ...g,
+        column: prev.column,
+        baseId: prev.id,
+        detail: withDetail(g.detail, `本级支出超出${prev.label}，此项流入用于补足支出`),
+      })
+      paid += g.value
+    } else {
+      // 拆成两段: 补足支出的部分挂在上一小计下方, 其余汇入本小计
+      const part = need - paid
+      const rest = g.value - part
+      toCosts.push({
+        ...g,
+        id: `${g.id}c`,
+        value: part,
+        column: prev.column,
+        baseId: prev.id,
+        sub: `占营收 ${fmtPct((part / revenue) * 100)}%`,
+        detail: withDetail(g.detail, `本级支出超出${prev.label}，其中 ${fmtFlowAmount(part)} 亿元用于补足支出，其余汇入${trunk}`),
+      })
+      toTrunk.push({
+        ...g,
+        value: rest,
+        sub: `占营收 ${fmtPct((rest / revenue) * 100)}%`,
+        detail: withDetail(g.detail, `其中 ${fmtFlowAmount(part)} 亿元已用于补足支出`),
+      })
+      paid = need
+    }
+  }
+  return { toCosts, toTrunk }
+}
+
 /**
  * 画一段: prev → (支出项落在主干带下方 / 流入项汇入小计底部) → trunk。
  * 小计缺失 → 这一段整体不画; 小计为负 → 画成「全部流向支出 + 亏损缺口」后截断。
@@ -533,8 +614,8 @@ function emitStage(ctx: Ctx, prev: FlowNode, s: StageSpec, eps: number): { trunk
   const R = ctx.revenue
   const alive = T > TOL
   // 支出项独占一列 (紧挨上一小计右侧), 列号先于小计
-  const side = ctx.column
-  ctx.column += 1
+  // 支出项独占一列: 上一小计(k) → 支出项(k+1) → 本小计(k+2), 与版式的「支出列与主干交替」对应
+  const side = prev.column + 1
 
   const costs: FlowNode[] = [...fOut.named, ...(fOut.bucket ? [fOut.bucket] : [])].map((l, i) => ({
     id: `c${side}:${i}`,
@@ -549,6 +630,8 @@ function emitStage(ctx: Ctx, prev: FlowNode, s: StageSpec, eps: number): { trunk
     detail: l.detail,
     tone: null,
   }))
+  // 没有支出项时小计直接占用支出列, 列号保持稠密 (版式按列号索引)
+  const trunkCol = costs.length > 0 ? side + 1 : side
   // 小计为负时占比基数退回上一小计 (小计节点不存在)
   const inBase = alive ? s.trunk.id : prev.id
   const inflows: FlowNode[] = [...fIn.named, ...(fIn.bucket ? [fIn.bucket] : [])].map((l, i) => ({
@@ -556,7 +639,7 @@ function emitStage(ctx: Ctx, prev: FlowNode, s: StageSpec, eps: number): { trunk
     label: l.label,
     value: l.value,
     // 流入项挂在它汇入的小计正下方; 亏损截断 (没有小计) 时挂在上一小计正下方
-    column: alive ? side + 1 : prev.column,
+    column: alive ? trunkCol : prev.column,
     role: 'inflow',
     kind: 'profit',
     seq: i,
@@ -584,8 +667,9 @@ function emitStage(ctx: Ctx, prev: FlowNode, s: StageSpec, eps: number): { trunk
         detail: '上一小计与各项流入不足以覆盖右侧支出，差额即亏损',
         tone: null,
       })
-    } else if (gap > TOL && costs.length > 0) {
-      // 不值得单画一个节点的取整缺口: 从最下面的一条支出里抹平
+    } else if (Math.abs(gap) > TOL && Math.abs(gap) <= SMOOTH_CAP && costs.length > 0) {
+      // 不值得单画一个节点的取整缺口 (正缺口), 或上一小计多于支出项、被省略的小「其他」桶 (负缺口):
+      // 都并回最下面的一条支出, 上一小计才恰好流完
       const last = costs[costs.length - 1]
       if (last !== undefined) costs[costs.length - 1] = { ...last, value: last.value - gap }
       gap = 0
@@ -599,7 +683,7 @@ function emitStage(ctx: Ctx, prev: FlowNode, s: StageSpec, eps: number): { trunk
     id: s.trunk.id,
     label: s.trunk.label,
     value: T,
-    column: side + 1,
+    column: trunkCol,
     role: 'spine',
     kind: 'profit',
     seq: 0,
@@ -608,9 +692,47 @@ function emitStage(ctx: Ctx, prev: FlowNode, s: StageSpec, eps: number): { trunk
     detail: s.trunk.detail,
     tone: null,
   }
-  fill(ctx, [prev, ...inflows], costs, node)
-  ctx.nodes.push(...costs, ...inflows, node)
-  return { trunk: { id: node.id, label: node.label, value: T }, deficit: false }
+  // 配平收尾: fold 省略的小「其他」桶 (含 split 丢弃的小科目净额) 并回最后一条已画线,
+  // 金额不超过 0.01 亿元, 两位小数显示不变 —— 保证逐节点进出严格相等
+  {
+    const diff = prev.value + total(inflows.map((n) => n.value)) - total(costs.map((n) => n.value)) - T
+    if (Math.abs(diff) > TOL && Math.abs(diff) <= SMOOTH_CAP) {
+      const lastCost = costs[costs.length - 1]
+      const lastIn = inflows[inflows.length - 1]
+      if (diff > 0 && lastCost !== undefined) costs[costs.length - 1] = { ...lastCost, value: lastCost.value + diff }
+      else if (diff < 0 && lastIn !== undefined) inflows[inflows.length - 1] = { ...lastIn, value: lastIn.value - diff }
+      else if (diff > 0 && lastIn !== undefined && lastIn.value - diff > TOL)
+        inflows[inflows.length - 1] = { ...lastIn, value: lastIn.value - diff }
+      else if (diff < 0 && lastCost !== undefined && lastCost.value + diff > TOL)
+        costs[costs.length - 1] = { ...lastCost, value: lastCost.value + diff }
+      else if (T + diff > TOL) node.value = T + diff
+    }
+  }
+  // 上一小计差一点点 (不足起画金额) 才够支付本级支出: 差额从最下面的一条支出与一条流入里各扣掉,
+  // 上一小计恰好支付全部支出 — 不为一点零头让流入项去补足支出
+  {
+    const short = total(costs.map((n) => n.value)) - prev.value
+    const lastCost = costs[costs.length - 1]
+    const lastIn = inflows[inflows.length - 1]
+    if (short > TOL && short <= eps && lastCost !== undefined && lastIn !== undefined && lastIn.value - short > TOL) {
+      costs[costs.length - 1] = { ...lastCost, value: lastCost.value - short }
+      inflows[inflows.length - 1] = { ...lastIn, value: lastIn.value - short }
+    }
+  }
+  const cover = supplementPlan(prev, costs, inflows, node.label, R, eps)
+  if (cover === null) {
+    fill(ctx, [prev, ...inflows], costs, node)
+    ctx.nodes.push(...costs, ...inflows, node)
+  } else {
+    // 上一小计支付支出项的上半段、余额留在主干上; 补足支出的流入项接着支付; 其余流入项汇入本小计
+    const rest = total(costs.map((n) => n.value)) - total(cover.toCosts.map((n) => n.value))
+    fill(ctx, [{ ...prev, value: rest }, ...cover.toCosts], costs, null)
+    const keep = prev.value - rest
+    if (keep > TOL) ctx.links.push({ source: prev.id, target: node.id, value: keep, kind: 'profit', tone: null })
+    for (const g of cover.toTrunk) ctx.links.push({ source: g.id, target: node.id, value: g.value, kind: 'profit', tone: null })
+    ctx.nodes.push(...costs, ...cover.toCosts, ...cover.toTrunk, node)
+  }
+  return { trunk: { id: node.id, label: node.label, value: node.value }, deficit: false }
 }
 
 /** 金额标签 (亿元两位小数); 不足 0.01 亿元的正数写作 <0.01 —— 图、明细表、tooltip、版式估宽共用 */
@@ -632,7 +754,7 @@ export function buildProfitFlow(input: ProfitFlowInput): ProfitFlow | null {
   const R = read(rev, 'overall_income')
   if (R === null || R <= EPS) return null
   const eps = floorOf(R)
-  const ctx: Ctx = { nodes: [], links: [], orgType, revenue: R, column: 0 }
+  const ctx: Ctx = { nodes: [], links: [], orgType, revenue: R }
   const newFormat = typeof input.statDate !== 'string' || input.statDate >= NEW_FORMAT_DATE
 
   // ---- 起点: 营业总收入; 左侧收入来源 = 主营构成 (通用企业) / 利润表科目 (金融企业) ----
@@ -692,11 +814,24 @@ export function buildProfitFlow(input: ProfitFlowInput): ProfitFlow | null {
     }
     if (cand.length > 0) {
       const f = fold(cand, Math.max(rest, 0), R, bucketLabel, eps)
-      lines = [...f.named, ...(f.bucket ? [f.bucket] : [])].map((l, i) => ({
+      // 色序只有 SOURCE_MAX 个: 超出的具名项并入「其他」桶, 不循环用色 (两项同色会认错)
+      const keep = new Set([...f.named].sort((a, b) => b.value - a.value).slice(0, SOURCE_MAX))
+      const named = f.named.filter((l) => keep.has(l))
+      const extra = f.named.filter((l) => !keep.has(l))
+      const bucketValue = (f.bucket?.value ?? 0) + total(extra.map((l) => l.value))
+      const parts = [
+        ...extra.map((l) => l.label),
+        ...(f.bucket !== null && f.bucket.detail !== null ? [f.bucket.detail.replace(/^含：/, '')] : []),
+      ]
+      const bucket: Line | null =
+        bucketValue >= eps
+          ? { label: bucketLabel, value: bucketValue, detail: parts.length > 0 ? `含：${parts.join('、')}` : null }
+          : null
+      lines = [...named, ...(bucket !== null ? [bucket] : [])].map((l, i) => ({
         label: l.label,
         value: l.value,
         detail: l.detail,
-        tone: l === f.bucket ? null : i % SOURCE_MAX,
+        tone: l === bucket ? null : i,
       }))
       source = { kind: 'statement', basis: null, refLabel: null }
     }
@@ -731,14 +866,19 @@ export function buildProfitFlow(input: ProfitFlowInput): ProfitFlow | null {
       tone: l.tone,
       estimated,
     }))
+    // 省略的小「其他」并回最后一条来源, 保证来源合计 = 营业总收入 (逐节点守恒)
+    {
+      const gap = R - total(sources.map((n) => n.value))
+      if (Math.abs(gap) > TOL && Math.abs(gap) <= SMOOTH_CAP) {
+        const last = sources[sources.length - 1]
+        if (last !== undefined) sources[sources.length - 1] = { ...last, value: last.value + gap }
+      }
+    }
     for (const n of sources) {
       ctx.links.push({ source: n.id, target: 'revenue', value: n.value, kind: 'source', tone: n.tone })
     }
     ctx.nodes.push(...sources)
     revenue = { ...revenue, column: 1, detail: '营业总收入 = 左侧各项来源合计' }
-    ctx.column = 2
-  } else {
-    ctx.column = 1
   }
   ctx.nodes.push(revenue)
   let prev = revenue
@@ -780,12 +920,7 @@ export function buildProfitFlow(input: ProfitFlowInput): ProfitFlow | null {
       fixedCost('销售费用', read(rev, 'sales_fee')),
       fixedCost('管理费用', read(rev, 'manage_fee', 'business_and_manage_fee')),
       fixedCost('研发费用', read(rev, 'rd_expense')),
-      fixedCost(
-        '财务费用',
-        read(rev, 'financial_expenses'),
-        '财务费用净收益',
-        '报表财务费用为负（利息收入大于利息支出），对利润是增项',
-      ),
+      signedCost('财务费用', read(rev, 'financial_expenses'), '财务费用净收益', '报表财务费用为负（利息收入大于利息支出），对利润是增项'),
     ]
     baseGains = [
       gain('其他收益', read(inv, 'other_income')),

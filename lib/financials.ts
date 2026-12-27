@@ -106,6 +106,10 @@ const SEG_BASIS: [string, string][] = [
 ]
 /** 主营构成里的合计行 (分项已含) 不进收入来源 */
 const SEG_TOTAL = /^(合计|小计|总计)$/
+/** 「其中：…」是上级分项的细分, 金额已含在上级里, 不单列 */
+const SEG_SUB = /^其中[:：]/
+/** 本身就是「其他」的分项 (其他 / 其他(补充) / 其他业务 等): 归入「其他」桶, 不具名、不占色序 */
+const SEG_BUCKET = /^其他([(（].*[)）]|产品|业务|业务收入|主营业务|收入|类|服务|分部)?$/
 /** 收入来源的色序数 (与 lib/profit-flow.ts 的 SOURCE_MAX 一致) */
 const SEG_TONES = 4
 
@@ -146,15 +150,16 @@ async function loadSegments(code: string, target: string): Promise<SegmentExtra>
   // 报告期 (新 → 旧) → 分类 → 分项 (只取收入为正的, 剔除合计行)
   const byDate = new Map<string, Map<string, FlowSegmentInput[]>>()
   for (const r of rows) {
-    if (r.income === null || !(r.income > 0) || SEG_TOTAL.test(r.itemName)) continue
+    if (r.income === null || !(r.income > 0) || SEG_TOTAL.test(r.itemName) || SEG_SUB.test(r.itemName)) continue
     let byType = byDate.get(r.reportDate)
     if (byType === undefined) {
       byType = new Map<string, FlowSegmentInput[]>()
       byDate.set(r.reportDate, byType)
     }
+    const item: FlowSegmentInput = { name: r.itemName, income: r.income, bucket: SEG_BUCKET.test(r.itemName) }
     const list = byType.get(r.segType)
-    if (list === undefined) byType.set(r.segType, [{ name: r.itemName, income: r.income }])
-    else list.push({ name: r.itemName, income: r.income })
+    if (list === undefined) byType.set(r.segType, [item])
+    else list.push(item)
   }
   /** 该报告期下按优先级第一种有数据的分类 */
   const pick = (date: string): [string, string] | null => {

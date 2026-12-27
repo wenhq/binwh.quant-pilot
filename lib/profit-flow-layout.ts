@@ -6,13 +6,15 @@
  *   │ [少数股东损益] 归母净利润 │ [分红·利息] 留存收益
  *   · 利润主干 (小计) 是一条自左向右逐级变细、微微上扬的绿带; 标签在小计右沿之上 (名称 / 金额 / 利润率,
  *     右对齐, 向左伸到流带上方), 相邻两个小计的标签互不压盖。
- *   · 每一级的支出项落在主干带下方、上一小计与下一小计之间, 自上而下叠成一列; 逐级右移也逐级下移 (阶梯)。
- *     标签在节点右侧 (名称 / 金额 / 占营收): 流带自节点左缘进、节点不向右流出, 标签不压流带。
- *   · 流入项挂在它汇入的小计正下方, 以竖直流带汇入小计底部, 标签在节点左侧 (落在最下面一条支出标签之下);
- *     亏损截断 (没有小计) 时流入项挂在上一小计正下方。
+ *   · 每一级的支出项紧挨着挂在本级主干带下方 (上一小计与下一小计之间), 自上而下叠成一列; 各级支出列相隔两列,
+ *     上下可以重叠 (不逐级下移成阶梯, 主干才占得到图高); 标签在节点右侧 (名称 / 金额 / 占营收):
+ *     流带自节点左缘进、节点不向右流出, 标签不压流带。
+ *   · 流入项紧贴它汇入的小计正下方, 以竖直流带汇入小计底部, 标签在节点左侧 (与左侧支出列的标签同处一格, 水平错开)。
+ *   · 不汇入小计的流入项 (补足本级支出的流入项; 亏损截断时的流入项与亏损缺口) 挂在上一小计下方,
+ *     接在汇入上一小计的流入项之后, 向右流进支出项。
  *   · 收入来源在营业总收入左侧, 标签在节点左侧; 整组与营业总收入条顶对齐 (比它矮时垂直居中)。
- *   · 供给与需求自上而下配平 (见 lib/profit-flow.ts 的 fill), 流带两端再各按对端位置排槽, 常规情形下互不交叉。
- *     例外: 上一小计独自盖不住本级支出、靠流入项补足时, 流入项 → 支出项的流带会斜穿右下角的标签区 (罕见)。
+ *   · 供给与需求自上而下配平 (见 lib/profit-flow.ts 的 fill / supplementPlan), 流带两端再各按对端位置排槽 (小计的入边贴顶);
+ *     流带一律自左向右, 常规情形下互不交叉、不压标签。
  *   · 纵向二分定标: 营业总收入条在图高预算内尽量高 (标签行距不随定标缩小); 横向按各列最长标签分配列距,
  *     给定宽度放不下 → fits=false (调用方横向滚动或改用明细表)。
  * 本模块可被客户端组件 import, 不得引入 server-only / prisma。
@@ -102,6 +104,8 @@ export const FLOW_WARN_W = 14
 
 /** 上下相邻两节点条的最小间距 */
 const GAP = 7
+/** 上下相邻的两块标签 (支出项 / 流入项各自成列) 之间的最小间隙: 没有间隙时读成一整块 */
+const LABEL_STACK = 4
 /** 标签行高 = 字号 × LINE */
 const LINE = 1.25
 /** 节点条最小可见厚度 */
@@ -124,8 +128,8 @@ const HEIGHT_TARGET = 640
 /** 营业总收入条的高度上限 (px); 改动时同步 lib/profit-flow.ts 的 SCALE_CAP */
 const BAR_CAP = 440
 /** 主干每过一级上扬的距离: 营业总收入条的 RISE_SHARE, 至多 RISE_MAX */
-const RISE_SHARE = 0.035
-const RISE_MAX = 14
+const RISE_SHARE = 0.02
+const RISE_MAX = 8
 /** 命中区在节点条 / 标签外留的余量 */
 const HIT_PAD = 2
 /** 估宽余量 (真实字体与估算的出入) */
@@ -229,15 +233,17 @@ const colWidth = (c: Col): number =>
 /**
  * 两列之间流带的最小行程。除流带本身外还要装下落在这一段里的文字:
  *   小计 → 支出项 / 支出项 → 小计 两段合起来, 要让后一个小计的标签 (右对齐在其节点条右沿) 不压前一个小计的标签;
- *   支出项 → 小计 一段还要装下支出项右侧的标签 (列宽里已计) 与小计下方流入项左侧的标签。
+ *   支出项 → 小计 一段还要并排装下支出项右侧的标签 (列宽里已计) 与小计下方流入项左侧的标签 (隔 LABEL_GAP)。
  */
 function runMin(from: Col, to: Col): number {
-  if (from.kind === 'source') return RUN0[0]
+  // 小计下方流入项的标签贴在小计条左侧: 左邻一列紧挨着时, 这段流带还要装得下这块标签 (并与支出标签隔开)
+  const inflowRoom = to.labelW > 0 ? FLOW_LABEL_PAD + LABEL_GAP + to.labelW : 0
+  if (from.kind === 'source') return Math.max(RUN0[0], inflowRoom)
   if (from.kind === 'side') {
-    return Math.max(RUN2[0], FLOW_LABEL_PAD + to.labelW, to.trunkW + LABEL_GAP - 2 * FLOW_BAR_W - RUN1[0])
+    return Math.max(RUN2[0], inflowRoom, to.trunkW + LABEL_GAP - 2 * FLOW_BAR_W - RUN1[0])
   }
   if (to.kind === 'side') return RUN1[0]
-  return Math.max(RUN_DIRECT[0], to.trunkW + LABEL_GAP - FLOW_BAR_W)
+  return Math.max(RUN_DIRECT[0], to.trunkW + LABEL_GAP - FLOW_BAR_W, inflowRoom)
 }
 
 /** 富余宽度最多再给这段流带加多少 */
@@ -257,7 +263,8 @@ const leadOf = (first: Col | undefined): number =>
     : first.kind === 'source'
       ? FLOW_LABEL_PAD + first.labelW
       : first.kind === 'spine'
-        ? Math.max(first.trunkW - FLOW_BAR_W, 0)
+        ? // 没有收入来源时, 首个小计 (亏损截断的亏损节点等) 下方流入项的标签也在这一列的左侧
+          Math.max(first.trunkW - FLOW_BAR_W, first.labelW > 0 ? FLOW_LABEL_PAD + first.labelW : 0)
         : 0
 
 /** 给定字号下的最小内容宽: 左侧标签 + 各列 (节点条 + 间距 + 最长标签) + 各段最短流带行程; 容器比它窄就放不下 */
@@ -273,6 +280,8 @@ export function flowMinWidth(flow: ProfitFlow, fontSize: number): number {
 }
 
 const heightOf = (n: FlowNode, s: number): number => Math.max(n.value * s, MIN_BAR)
+/** 第一条流入项与小计条之间至少留这么高的竖直流带 (条比标签高时只有 GAP, 看不出是「汇入」) */
+const INFLOW_RUN_MIN = 22
 
 interface Vertical {
   /** 节点条顶边 y */
@@ -284,17 +293,18 @@ interface Vertical {
 
 /**
  * 纵向排布 (标签行距不随定标 s 缩小):
- *   主干顶边逐级上扬 → 收入来源与营业总收入条顶对齐 → 逐段: 支出项自 [上一主干带下沿, 上一级支出堆底] 较低者起向下叠,
- *   流入项自 [本小计底, 最下面一条支出标签底] 较低者再隔一个标签位起向下叠。
+ *   主干顶边逐级上扬 → 收入来源与营业总收入条顶对齐 → 逐段: 支出项自 [主干带下沿] 起向下叠 (成列的标签之间留间隙),
+ *   汇入小计的流入项自 [本小计底 + 汇入它的横向流带探下来的一截] 起隔一段竖直流带向下叠,
+ *   不汇入小计的流入项 (补足本级支出 / 亏损截断) 自 [上一小计条底 + 探下来的一截, 汇入它的流入项标签底] 较低者起向下叠。
  */
 function placeVertical(flow: ProfitFlow, cols: Col[], s: number, metrics: Map<string, LabelMetrics>): Vertical {
   const hOf = (n: FlowNode): number => heightOf(n, s)
   const lhOf = (n: FlowNode): number => metrics.get(n.id)?.h ?? 0
-  /** 上下相邻两节点条的间距: 至少 GAP, 且两块标签 (各自以节点条垂直居中) 不重叠 */
+  /** 上下相邻两节点条的间距: 至少 GAP, 且两块标签 (各自以节点条垂直居中) 之间至少隔 LABEL_STACK */
   const gapBetween = (a: FlowNode, b: FlowNode): number =>
-    Math.max(GAP, (lhOf(a) + lhOf(b) - hOf(a) - hOf(b)) / 2)
-  /** 节点条顶边到上方参照线的距离: 至少 GAP, 且标签块整体落在参照线之下 */
-  const clearBelow = (n: FlowNode): number => Math.max(GAP, (lhOf(n) - hOf(n)) / 2 + 2)
+    Math.max(GAP, (lhOf(a) + lhOf(b) - hOf(a) - hOf(b)) / 2 + LABEL_STACK)
+  /** 节点条顶边到上方参照线的距离: 至少 GAP, 且标签块整体落在参照线之下 LABEL_STACK */
+  const clearBelow = (n: FlowNode): number => Math.max(GAP, (lhOf(n) - hOf(n)) / 2 + LABEL_STACK)
 
   const top = new Map<string, number>()
   const spines: FlowNode[] = []
@@ -326,37 +336,80 @@ function placeVertical(flow: ProfitFlow, cols: Col[], s: number, metrics: Map<st
     })
   }
 
-  // 逐段
-  let stair = -Infinity
+  const byId = new Map(flow.nodes.map((n) => [n.id, n]))
+  /** 横向出边整块在节点条上垂直居中: 第一条出边 (留在主干上的那一段) 的上沿相对节点条顶的偏移 */
+  const offOf = (nd: FlowNode): number => {
+    let out = 0
+    for (const l of flow.links) if (l.source === nd.id && byId.get(l.target)?.column !== nd.column) out += l.value * s
+    return Math.max(0, (hOf(nd) - out) / 2)
+  }
+  /**
+   * 汇入小计的横向流带在它来源一端探到小计条底以下的深度 (小计左下方的标签要避开):
+   * 主干带自左向右上扬, 它在上一小计一端的下沿可能低于小计条底; 收入来源组比营业总收入条长时, 来源条伸出条底
+   */
+  const dipOf = (p: FlowNode): number => {
+    const bottom = (top.get(p.id) ?? 0) + hOf(p)
+    let dip = 0
+    for (const l of flow.links) {
+      if (l.target !== p.id) continue
+      const from = byId.get(l.source)
+      if (from === undefined || from.column === p.column) continue
+      dip = Math.max(dip, (top.get(from.id) ?? 0) + (from.role === 'spine' ? offOf(from) : 0) + l.value * s - bottom)
+    }
+    return dip
+  }
+
+  // 逐段: 支出项紧挨着挂在本级主干带下方 (各级支出列相隔两列, 上下可以重叠)
   spines.forEach((p, j) => {
     const host = spines[j + 1] ?? p
     const sideCol = cols[p.column + 1]
     const costs = sideCol !== undefined && sideCol.kind === 'side' ? sideCol.nodes : []
-    const inflows = (cols[host.column]?.nodes ?? []).filter((nd) => nd.role === 'inflow')
-    // 留在主干上的那一段 (上一小计 → 本小计) 的厚度: 支出项从它的下沿起
+    const column = cols[p.column]?.nodes ?? []
+    // 汇入本列小计的流入项 (竖直流带进小计底部); 其余流入项不汇入它
+    const joins = (nd: FlowNode): boolean => flow.links.some((l) => l.source === nd.id && l.target === p.id)
+    // 留在主干上的那一段 (本小计 → 下一小计) 的厚度: 支出项从它的下沿起
     let band = 0
     for (const l of flow.links) if (l.source === p.id && l.target === host.id) band += l.value * s
 
-    let cursor = Math.max((top.get(p.id) ?? 0) + band, stair)
-    let labelFloor = -Infinity
+    let cursor = (top.get(p.id) ?? 0) + offOf(p) + band
     costs.forEach((c, i) => {
       cursor += i === 0 ? clearBelow(c) : gapBetween(costs[i - 1] ?? c, c)
       top.set(c.id, cursor)
-      labelFloor = cursor + hOf(c) / 2 + lhOf(c) / 2
       cursor += hOf(c)
     })
-    if (costs.length > 0) stair = cursor
 
-    const hostBottom = (top.get(host.id) ?? 0) + hOf(host)
-    let below = -Infinity
-    inflows.forEach((nd, i) => {
-      const at =
-        i === 0
-          ? Math.max(hostBottom, labelFloor) + clearBelow(nd)
-          : below + gapBetween(inflows[i - 1] ?? nd, nd)
-      top.set(nd.id, at)
-      below = at + hOf(nd)
-    })
+    // 挂在 p 下方但不汇入 p 的流入项 (补足本级支出的流入项; 亏损截断时的流入项与亏损缺口):
+    // 自 [p 的条底 + 探下来的那一截] 与已排好的流入项的标签底中较低者起向下叠 (汇入 p 的流入项在上一段已排好, 原位不动)
+    const footOf = (nd: FlowNode): number => {
+      const t = top.get(nd.id) ?? 0
+      return Math.max(t + hOf(nd), t + hOf(nd) / 2 + lhOf(nd) / 2)
+    }
+    let below = (top.get(p.id) ?? 0) + hOf(p) + dipOf(p)
+    let lowest: FlowNode | null = null
+    for (const nd of column) {
+      if (nd.role !== 'inflow' || !top.has(nd.id)) continue
+      below = Math.max(below, footOf(nd))
+      lowest = lowest === null || (top.get(nd.id) ?? 0) > (top.get(lowest.id) ?? 0) ? nd : lowest
+    }
+    for (const nd of column) {
+      if (nd.role !== 'inflow' || joins(nd)) continue
+      below += lowest === null ? clearBelow(nd) : gapBetween(lowest, nd)
+      top.set(nd.id, below)
+      below += hOf(nd)
+      lowest = nd
+    }
+    if (host === p) return
+
+    // 汇入小计的流入项: 紧贴小计下方, 再让开探到小计条底以下的那一截横向流带
+    let under = (top.get(host.id) ?? 0) + hOf(host) + dipOf(host)
+    let above: FlowNode | null = null
+    for (const nd of cols[host.column]?.nodes ?? []) {
+      if (nd.role !== 'inflow' || !flow.links.some((l) => l.source === nd.id && l.target === host.id)) continue
+      under += above === null ? Math.max(clearBelow(nd), INFLOW_RUN_MIN) : gapBetween(above, nd)
+      top.set(nd.id, under)
+      under += hOf(nd)
+      above = nd
+    }
   })
 
   let min = Infinity
@@ -366,8 +419,11 @@ function placeVertical(flow: ProfitFlow, cols: Col[], s: number, metrics: Map<st
     if (t === undefined) continue
     const lh = lhOf(n)
     // 小计的标签在节点条之上; 其余节点的标签以节点条垂直居中
-    min = Math.min(min, n.role === 'spine' ? t - FLOW_LABEL_PAD - lh : t + hOf(n) / 2 - lh / 2)
-    max = Math.max(max, n.role === 'spine' ? t + hOf(n) : t + hOf(n) / 2 + lh / 2)
+    // 条比标签高时 (高大的支出项 / 流入项) 以条为准, 节点条不探出图外
+    const head = n.role === 'spine' ? t - FLOW_LABEL_PAD - lh : Math.min(t, t + hOf(n) / 2 - lh / 2)
+    const foot = n.role === 'spine' ? t + hOf(n) : Math.max(t + hOf(n), t + hOf(n) / 2 + lh / 2)
+    min = Math.min(min, head)
+    max = Math.max(max, foot)
   }
   return { top, min: Number.isFinite(min) ? min : 0, max: Number.isFinite(max) ? max : 0 }
 }
@@ -477,7 +533,7 @@ export function layoutProfitFlow(flow: ProfitFlow, width: number, fontSize: numb
 
   // ---- 流带开槽 ----
   // 横向流带: 出边沿源节点右沿、入边沿目标节点左沿, 自上而下; 顺序 = 对端节点的上下位置
-  // 纵向流带 (同列的流入项 → 小计): 沿流入项上沿 / 小计下沿, 靠右对齐 (左下角留给横向入边)
+  // 纵向流带 (同列的流入项 → 小计): 沿流入项上沿 / 小计下沿, 靠右对齐 (小计的横向入边贴顶, 两者不相扰)
   const outH: number[][] = nodes.map(() => [])
   const inH: number[][] = nodes.map(() => [])
   const outV: number[][] = nodes.map(() => [])
@@ -506,6 +562,8 @@ export function layoutProfitFlow(flow: ProfitFlow, width: number, fontSize: numb
     return p === undefined ? 0 : p.x + p.w / 2
   }
   const endOf = (i: number): number => at.get(flow.links[i]?.target ?? '') ?? 0
+  /** 流带的终点是否为主干小计 (汇入下一小计的主干带排在该节点出边的最上面) */
+  const trunkRank = (i: number): number => (nodes[i]?.node.role === 'spine' ? 0 : 1)
   const startOf = (i: number): number => at.get(flow.links[i]?.source ?? '') ?? 0
   type Span = [number, number]
   const sy = new Map<number, Span>()
@@ -513,7 +571,7 @@ export function layoutProfitFlow(flow: ProfitFlow, width: number, fontSize: numb
   const sx = new Map<number, Span>()
   const tx = new Map<number, Span>()
   /**
-   * 沿节点的一条边顺序开槽。合计小于边长时居中 (条有最小厚度 / 流带比条细);
+   * 沿节点的一条边顺序开槽。合计小于边长时居中 (条有最小厚度 / 流带比条细); 小计的入边贴顶 (主干带沿顶边走, 底边留给汇入的流入项);
    * 略大于边长时 (小于起画金额、未单独成项的科目) 等比压进边内, 流带不溢出节点。
    */
   const stack = (
@@ -521,11 +579,12 @@ export function layoutProfitFlow(flow: ProfitFlow, width: number, fontSize: numb
     start: number,
     idxs: number[],
     store: Map<number, Span>,
-    align: 'center' | 'end',
+    align: 'start' | 'center' | 'end',
   ): void => {
     const sum = idxs.reduce((acc, i) => acc + slotOf(i), 0)
     const squeeze = sum > len ? len / sum : 1
-    let off = start + (align === 'end' ? len - sum * squeeze : (len - sum * squeeze) / 2)
+    const room = len - sum * squeeze
+    let off = start + (align === 'end' ? room : align === 'center' ? room / 2 : 0)
     for (const i of idxs) {
       const end = off + slotOf(i) * squeeze
       store.set(i, [off, end])
@@ -535,10 +594,12 @@ export function layoutProfitFlow(flow: ProfitFlow, width: number, fontSize: numb
   nodes.forEach((p, k) => {
     const o = outH[k] ?? []
     const inn = inH[k] ?? []
-    o.sort((a, b) => cy(endOf(a)) - cy(endOf(b)))
+    // 出边顺序: 留在主干上的那一段 (汇入下一小计) 在最上, 其余按对端节点的上下位置 — 两端顺序一致, 流带不交叉;
+    // 第一条支出的标签紧贴在主干带下沿之下, 主干带也就不压它
+    o.sort((a, b) => trunkRank(endOf(a)) - trunkRank(endOf(b)) || cy(endOf(a)) - cy(endOf(b)))
     inn.sort((a, b) => cy(startOf(a)) - cy(startOf(b)))
     stack(p.h, p.y, o, sy, 'center')
-    stack(p.h, p.y, inn, ty, 'center')
+    stack(p.h, p.y, inn, ty, p.node.role === 'spine' ? 'start' : 'center')
     const ov = outV[k] ?? []
     const iv = inV[k] ?? []
     ov.sort((a, b) => cx(endOf(a)) - cx(endOf(b)))
