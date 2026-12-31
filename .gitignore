@@ -24,5 +24,8 @@ prisma/legacy/system-settings-backup.json
 logs/
 dev.log
 
+# local ops notes (kept local, not uploaded)
+docs/session.md
+
 # database files (legacy sqlite)
 *.db
